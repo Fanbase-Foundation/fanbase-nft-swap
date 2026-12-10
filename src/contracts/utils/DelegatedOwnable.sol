@@ -1,3 +1,4 @@
+// Modified by Fanbase (2026): fix F-3, ParentOwnerChanged now reports the previous parent.
 pragma solidity ^0.8.4;
 
 import {IOwnable} from "../interfaces/IOwnable.sol";
@@ -42,8 +43,9 @@ contract DelegatedOwnable {
      */
     function changeOwnableParent(address _newParent) public onlyOwner {
         require(_newParent != address(0), "D3"); // DelegatedOwnable#changeOwnableParent: INVALID_ADDRESS
-        ownableParent = _newParent;
+        // Fanbase fix F-3: emit before the write so previousParent is the old parent
         emit ParentOwnerChanged(ownableParent, _newParent);
+        ownableParent = _newParent;
     }
 
     /**

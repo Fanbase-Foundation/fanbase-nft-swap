@@ -1,3 +1,4 @@
+// Modified by Fanbase (2026): fix F-3, OwnershipTransferred now reports the previous owner.
 pragma solidity ^0.8.4;
 
 /**
@@ -33,8 +34,9 @@ contract Ownable {
      */
     function transferOwnership(address _newOwner) public onlyOwner {
         require(_newOwner != address(0), "Ownable#transferOwnership: INVALID_ADDRESS");
-        owner = _newOwner;
+        // Fanbase fix F-3: emit before the write so previousOwner is the old owner
         emit OwnershipTransferred(owner, _newOwner);
+        owner = _newOwner;
     }
 
     /**

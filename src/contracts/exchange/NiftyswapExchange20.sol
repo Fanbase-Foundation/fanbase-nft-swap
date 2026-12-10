@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Fanbase (2026): fix F-1, the royalty from the rounding trade in
+// _removeLiquidity is also taken out of the currency reserve. See "Fanbase fix F-1".
 pragma solidity ^0.8.4;
 
 import {INiftyswapExchange20} from "../interfaces/INiftyswapExchange20.sol";
@@ -531,7 +533,9 @@ contract NiftyswapExchange20 is
                 currencyNumerator += boughtCurrencyNumerator;
 
                 // Add royalty numerator (needs to be converted to ROYALTIES_DENOMINATOR)
-                royaltyNumerator = royaltyNumerator * ROYALTIES_DENOMINATOR / _totalLiquidity;
+                // Fanbase fix F-1: round the royalty down to whole currency units, so that
+                // _removeLiquidity can take exactly the same amount out of the currency reserve
+                royaltyNumerator = (royaltyNumerator / _totalLiquidity) * ROYALTIES_DENOMINATOR;
             }
         }
 
@@ -594,6 +598,8 @@ contract NiftyswapExchange20 is
             // Calculate amount to withdraw for currency  and Token _id
             uint256 currencyAmount;
             uint256 tokenAmount;
+            // Fanbase fix F-1: royalty paid out of this pool's currency reserve
+            uint256 royaltyAmount;
 
             {
                 uint256 tokenReserve = tokenReserves[i];
@@ -613,6 +619,7 @@ contract NiftyswapExchange20 is
 
                 // Add royalties
                 royaltiesNumerator[royaltyRecipient] += royaltyNumerator;
+                royaltyAmount = royaltyNumerator / ROYALTIES_DENOMINATOR;
 
                 // Add trade info to event
                 eventObjs[i].soldTokenNumerator = soldTokenNumerator;
@@ -628,7 +635,8 @@ contract NiftyswapExchange20 is
             totalSupplies[id] = totalLiquidity - amountPool;
 
             // Update currency reserve size for Token id
-            currencyReserves[id] = currencyReserve - currencyAmount;
+            // Fanbase fix F-1: the royalty leaves the reserve too, otherwise it is owed twice
+            currencyReserves[id] = currencyReserve - currencyAmount - royaltyAmount;
 
             // Update totalCurrency and tokenAmounts
             totalCurrency += currencyAmount;
