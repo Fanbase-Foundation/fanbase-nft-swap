@@ -3,10 +3,12 @@ src = 'src/contracts'
 out = 'foundry_artifacts'
 libs = ["node_modules", "lib"]
 test = 'tests_foundry'
-# Fanbase: compiler settings matching hardhat.config.ts (upstream release build)
+# Fanbase: compiler as in hardhat.config.ts (upstream release build). Optimizer runs lowered
+# from 1650 to 200 (the solc default) so NiftyswapFactory20, which embeds the exchange code,
+# stays under the 24,576-byte contract size limit after the Fanbase fixes.
 solc_version = '0.8.16'
 optimizer = true
-optimizer_runs = 1650
+optimizer_runs = 200
 
 [lint]
 lint_on_build = false

@@ -3,7 +3,9 @@
 // - F-1: the royalty from the rounding trade in _removeLiquidity is also taken out of the currency reserve;
 // - N-1: adding liquidity takes a minimum LP amount per id and never mints 0 LP (AddLiquidityObj.minLiquidity);
 // - N-2: removing liquidity cannot leave LP tokens with a zero currency reserve;
-// - N-3: no royalty is credited to address(0).
+// - N-3: no royalty is credited to address(0);
+// - A-1: getSellPrice multiplies and divides at full precision, so removing liquidity cannot overflow;
+// - A-2: only the token owner (not an approved operator) can add liquidity, since the owner pays currency.
 pragma solidity ^0.8.4;
 
 import {INiftyswapExchange20} from "../interfaces/INiftyswapExchange20.sol";
@@ -337,9 +339,52 @@ contract NiftyswapExchange20 is
 
         // Calculate amount to receive (with fee) before royalty
         uint256 _assetSoldAmount_withFee = _assetSoldAmount * FEE_MULTIPLIER;
-        uint256 numerator = _assetSoldAmount_withFee * _assetBoughtReserve;
         uint256 denominator = (_assetSoldReserve * 1000) + _assetSoldAmount_withFee;
-        return numerator / denominator; //Rounding errors will favor Niftyswap, so nothing to do
+        // Fanbase fix A-1: full-precision multiply-then-divide. _removeLiquidity calls this with reserves
+        // multiplied by the LP supply, and the plain product overflowed in large pools, locking liquidity.
+        // Same result as before wherever the old formula did not overflow.
+        return _mulDiv(_assetSoldAmount_withFee, _assetBoughtReserve, denominator); //Rounding errors will favor Niftyswap, so nothing to do
+    }
+
+    /**
+     * @dev Fanbase fix A-1: floor(x * y / denominator) with a 512-bit intermediate product.
+     * From OpenZeppelin Contracts v4.8 Math.mulDiv (MIT), originally by Remco Bloemen.
+     */
+    function _mulDiv(uint256 x, uint256 y, uint256 denominator) private pure returns (uint256 result) {
+        unchecked {
+            uint256 prod0; // Least significant 256 bits of the product
+            uint256 prod1; // Most significant 256 bits of the product
+            assembly {
+                let mm := mulmod(x, y, not(0))
+                prod0 := mul(x, y)
+                prod1 := sub(sub(mm, prod0), lt(mm, prod0))
+            }
+            if (prod1 == 0) {
+                return prod0 / denominator;
+            }
+            require(denominator > prod1, "NE20#37"); // NiftyswapExchange20#_mulDiv: OVERFLOW
+            uint256 remainder;
+            assembly {
+                remainder := mulmod(x, y, denominator)
+                prod1 := sub(prod1, gt(remainder, prod0))
+                prod0 := sub(prod0, remainder)
+            }
+            uint256 twos = denominator & (~denominator + 1);
+            assembly {
+                denominator := div(denominator, twos)
+                prod0 := div(prod0, twos)
+                twos := add(div(sub(0, twos), twos), 1)
+            }
+            prod0 |= prod1 * twos;
+            uint256 inverse = (3 * denominator) ^ 2;
+            inverse *= 2 - denominator * inverse;
+            inverse *= 2 - denominator * inverse;
+            inverse *= 2 - denominator * inverse;
+            inverse *= 2 - denominator * inverse;
+            inverse *= 2 - denominator * inverse;
+            inverse *= 2 - denominator * inverse;
+            result = prod0 * inverse;
+        }
     }
 
     /**
@@ -768,7 +813,7 @@ contract NiftyswapExchange20 is
      * @return bytes4(keccak256("onERC1155BatchReceived(address,address,uint256[],uint256[],bytes)")
      */
     function onERC1155BatchReceived(
-        address, // _operator,
+        address _operator,
         address _from,
         uint256[] memory _ids,
         uint256[] memory _amounts,
@@ -811,6 +856,9 @@ contract NiftyswapExchange20 is
         } else if (functionSignature == ADDLIQUIDITY_SIG) {
             // Only allow to receive ERC-1155 tokens from `token` contract
             require(msg.sender == address(token), "NE20#24"); // NiftyswapExchange20#onERC1155BatchReceived: INVALID_TOKEN_TRANSFERRED
+            // Fanbase fix A-2: the provider pays currency, so only the token owner may add liquidity,
+            // not an operator the owner approved on the token contract
+            require(_operator == _from, "NE20#36"); // NiftyswapExchange20#onERC1155BatchReceived: OPERATOR_NOT_PROVIDER
 
             // Decode AddLiquidityObj from _data to call _addLiquidity()
             AddLiquidityObj memory obj;
