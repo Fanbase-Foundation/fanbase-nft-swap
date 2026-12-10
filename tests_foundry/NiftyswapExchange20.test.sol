@@ -287,9 +287,15 @@ contract NiftyswapExchange20Test is Niftyswap20TestHelper {
         erc1155Mock.safeBatchTransferFrom(
             OPERATOR, exchangeAddr, types2, tokens1, encodeAddLiquidity(currencies2, block.timestamp)
         );
-        vm.expectRevert(stdError.indexOOBError);
+        // Fanbase N-1: minLiquidity length is checked first, with its own error
+        vm.expectRevert("NE20#33");
         erc1155Mock.safeBatchTransferFrom(
             OPERATOR, exchangeAddr, types2, tokens2, encodeAddLiquidity(currencies1, block.timestamp)
+        );
+        // maxCurrency shorter than the ids, minLiquidity of the right length
+        vm.expectRevert(stdError.indexOOBError);
+        erc1155Mock.safeBatchTransferFrom(
+            OPERATOR, exchangeAddr, types2, tokens2, encodeAddLiquidity(currencies1, new uint256[](2), block.timestamp)
         );
         vm.stopPrank();
     }

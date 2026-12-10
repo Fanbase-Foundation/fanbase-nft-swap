@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Fanbase (2026): N-1, AddLiquidityObj has minLiquidity.
 pragma solidity ^0.8.4;
 
 interface INiftyswapExchange20 {
@@ -50,6 +51,7 @@ interface INiftyswapExchange20 {
     struct AddLiquidityObj {
         uint256[] maxCurrency; // Maximum number of currency to deposit with tokens
         uint256 deadline; // Timestamp after which the tx isn't valid anymore
+        uint256[] minLiquidity; // Fanbase fix N-1: minimum LP tokens to receive for each token id
     }
 
     struct RemoveLiquidityObj {

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// Modified by Fanbase (2026): fix F-1, the royalty from the rounding trade in
-// _removeLiquidity is also taken out of the currency reserve. See "Fanbase fix F-1".
+// Modified by Fanbase (2026), see the "Fanbase fix" comments:
+// - F-1: the royalty from the rounding trade in _removeLiquidity is also taken out of the currency reserve;
+// - N-1: adding liquidity takes a minimum LP amount per id and never mints 0 LP (AddLiquidityObj.minLiquidity);
+// - N-2: removing liquidity cannot leave LP tokens with a zero currency reserve;
+// - N-3: no royalty is credited to address(0).
 pragma solidity ^0.8.4;
 
 import {INiftyswapExchange20} from "../interfaces/INiftyswapExchange20.sol";
@@ -370,23 +373,24 @@ contract NiftyswapExchange20 is
      * @param _provider      Address that provides liquidity to the reserve
      * @param _tokenIds      Array of Token IDs where liquidity is added
      * @param _tokenAmounts  Array of amount of Tokens deposited corresponding to each ID provided in _tokenIds
-     * @param _maxCurrency   Array of maximum number of tokens deposited for each ID provided in _tokenIds.
-     * Deposits max amount if total liquidity pool token supply is 0.
-     * @param _deadline      Timestamp after which this transaction will be reverted
+     * @param _obj          maxCurrency: maximum currency deposited for each ID provided in _tokenIds
+     * (deposits max amount if total liquidity pool token supply is 0); deadline: timestamp after which
+     * this transaction will be reverted; minLiquidity: minimum LP tokens minted for each ID (Fanbase fix N-1)
      */
     function _addLiquidity(
         address _provider,
         uint256[] memory _tokenIds,
         uint256[] memory _tokenAmounts,
-        uint256[] memory _maxCurrency,
-        uint256 _deadline
+        AddLiquidityObj memory _obj // Fanbase fix N-1: maxCurrency, deadline and minLiquidity together
     ) internal nonReentrant {
         // Requirements
         // solhint-disable-next-line not-rely-on-time
-        require(_deadline >= block.timestamp, "NE20#10"); // NiftyswapExchange20#_addLiquidity: DEADLINE_EXCEEDED
+        require(_obj.deadline >= block.timestamp, "NE20#10"); // NiftyswapExchange20#_addLiquidity: DEADLINE_EXCEEDED
 
         // Initialize variables
         uint256 nTokens = _tokenIds.length; // Number of Token IDs to deposit
+        // Fanbase fix N-1: one minimum per token id
+        require(_obj.minLiquidity.length == nTokens, "NE20#33"); // NiftyswapExchange20#_addLiquidity: INSUFFICIENT_LIQUIDITY_MINTED
         uint256 totalCurrency = 0; // Total amount of currency tokens to transfer
 
         // Initialize arrays
@@ -406,7 +410,7 @@ contract NiftyswapExchange20 is
             uint256 amount = _tokenAmounts[i];
 
             // Check if input values are acceptable
-            require(_maxCurrency[i] > 0, "NE20#11"); // NiftyswapExchange20#_addLiquidity: NULL_MAX_CURRENCY
+            require(_obj.maxCurrency[i] > 0, "NE20#11"); // NiftyswapExchange20#_addLiquidity: NULL_MAX_CURRENCY
             require(amount > 0, "NE20#12"); // NiftyswapExchange20#_addLiquidity: NULL_TOKENS_AMOUNT
 
             // Current total liquidity calculated in currency token
@@ -431,7 +435,7 @@ contract NiftyswapExchange20 is
                  * Adding 1 if rounding errors so to not favor users incorrectly
                  */
                 (uint256 currencyAmount, bool rounded) = divRound(amount * currencyReserve, tokenReserve - amount);
-                require(_maxCurrency[i] >= currencyAmount, "NE20#13"); // NiftyswapExchange20#_addLiquidity: MAX_CURRENCY_AMOUNT_EXCEEDED
+                require(_obj.maxCurrency[i] >= currencyAmount, "NE20#13"); // NiftyswapExchange20#_addLiquidity: MAX_CURRENCY_AMOUNT_EXCEEDED
 
                 // Update currency reserve size for Token id before transfer
                 currencyReserves[tokenId] = currencyReserve + currencyAmount;
@@ -448,7 +452,7 @@ contract NiftyswapExchange20 is
                 // Mint liquidity ownership tokens and increase liquidity supply accordingly
                 totalSupplies[tokenId] = totalLiquidity + liquiditiesToMint[i];
             } else {
-                uint256 maxCurrency = _maxCurrency[i];
+                uint256 maxCurrency = _obj.maxCurrency[i];
 
                 // Otherwise rounding error could end up being significant on second deposit
                 require(maxCurrency >= 1000, "NE20#14"); // NiftyswapExchange20#_addLiquidity: INVALID_CURRENCY_AMOUNT
@@ -467,6 +471,13 @@ contract NiftyswapExchange20 is
                 liquiditiesToMint[i] = maxCurrency;
                 currencyAmounts[i] = maxCurrency;
             }
+
+            // Fanbase fix N-1: never mint 0 LP, and respect the provider's minimum
+            // (protects the deposit when the price moved before it was executed)
+            require(
+                liquiditiesToMint[i] > 0 && liquiditiesToMint[i] >= _obj.minLiquidity[i],
+                "NE20#33" // NiftyswapExchange20#_addLiquidity: INSUFFICIENT_LIQUIDITY_MINTED
+            );
         }
 
         // Transfer all currency to this contract
@@ -638,6 +649,10 @@ contract NiftyswapExchange20 is
             // Fanbase fix F-1: the royalty leaves the reserve too, otherwise it is owed twice
             currencyReserves[id] = currencyReserve - currencyAmount - royaltyAmount;
 
+            // Fanbase fix N-2: while LP tokens remain, the currency reserve must stay above zero,
+            // otherwise prices divide by zero and the pool of this id is bricked for good
+            require(totalSupplies[id] == 0 || currencyReserves[id] > 0, "NE20#34"); // NiftyswapExchange20#_removeLiquidity: RESERVE_EMPTIED
+
             // Update totalCurrency and tokenAmounts
             totalCurrency += currencyAmount;
             tokenAmounts[i] = tokenAmount;
@@ -800,7 +815,7 @@ contract NiftyswapExchange20 is
             // Decode AddLiquidityObj from _data to call _addLiquidity()
             AddLiquidityObj memory obj;
             (, obj) = abi.decode(_data, (bytes4, AddLiquidityObj));
-            _addLiquidity(_from, _ids, _amounts, obj.maxCurrency, obj.deadline);
+            _addLiquidity(_from, _ids, _amounts, obj);
 
             //
             // Removing Liquidity Tokens
@@ -871,6 +886,8 @@ contract NiftyswapExchange20 is
         bool isERC2981 = token.supportsInterface(type(IERC2981).interfaceId);
         require(!isERC2981, "NE20#30"); // NiftyswapExchange20#setRoyaltyInfo: TOKEN SUPPORTS ERC-2981
         require(_fee <= MAX_ROYALTY, "NE20#31"); // NiftyswapExchange20#setRoyaltyInfo: ROYALTY_FEE_IS_TOO_HIGH
+        // Fanbase fix N-3: royalties credited to address(0) could never be sent
+        require(_fee == 0 || _recipient != address(0), "NE20#35"); // NiftyswapExchange20#setRoyaltyInfo: INVALID_RECIPIENT
 
         globalRoyaltyFee = _fee;
         globalRoyaltyRecipient = _recipient;
@@ -903,6 +920,8 @@ contract NiftyswapExchange20 is
             try IERC2981(address(token)).royaltyInfo(_tokenId, _cost) returns (address _r, uint256 _c) {
                 // Cap to 25% of the total amount of currency
                 uint256 max = _cost * MAX_ROYALTY / ROYALTIES_DENOMINATOR;
+                // Fanbase fix N-3: no royalty when the token names no recipient
+                if (_r == address(0)) return (address(0), 0);
                 return (_r, _c > max ? max : _c);
             } catch {
                 // Default back to global setting if error occurs

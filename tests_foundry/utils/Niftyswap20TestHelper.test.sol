@@ -15,7 +15,18 @@ abstract contract Niftyswap20TestHelper is TestHelperBase {
         pure
         returns (bytes memory data)
     {
-        return abi.encode(ADDLIQUIDITY20_SIG, INiftyswapExchange20.AddLiquidityObj(maxCurrency, deadline));
+        // Fanbase N-1: no minimum LP (0 for every id)
+        return encodeAddLiquidity(maxCurrency, new uint256[](maxCurrency.length), deadline);
+    }
+
+    // Fanbase N-1: add liquidity with a minimum LP amount per id
+
+    function encodeAddLiquidity(uint256[] memory maxCurrency, uint256[] memory minLiquidity, uint256 deadline)
+        internal
+        pure
+        returns (bytes memory data)
+    {
+        return abi.encode(ADDLIQUIDITY20_SIG, INiftyswapExchange20.AddLiquidityObj(maxCurrency, deadline, minLiquidity));
     }
 
     function encodeRemoveLiquidity(uint256[] memory minCurrency, uint256[] memory minToken, uint256 deadline)
