@@ -16,7 +16,8 @@ interface IEx is IFnbswapExchange20, IERC1155 {}
  * Fanbase audit 2026-12 findings in upstream Fnbswap Exchange20:
  * N-1 adding liquidity had no lower bound (sandwich, 0 LP minted), fixed as M-1 with a minimum currency;
  * N-2 a removal could leave LP supply with a zero currency reserve, bricking the pool;
- * N-3 royalties credited to address(0) were stuck forever.
+ * N-3 royalties credited to address(0) were stuck forever;
+ * E-4 checks that a pool cannot be bricked without a locked minimum liquidity.
  */
 contract FanbaseAuditFixesTest is Fnbswap20TestHelper {
     uint256 constant LP_FEE = 10; // 1%
@@ -123,6 +124,45 @@ contract FanbaseAuditFixesTest is Fnbswap20TestHelper {
         assertEq(ex.getCurrencyReserves(_one(ID))[0], 0);
         // the pool can be seeded again
         _add(HONEST, 10, 1000e18, 0);
+    }
+
+    // ---------- E-4 ----------
+    // No locked minimum liquidity, like upstream Niftyswap: LP shares are counted in whole NFTs,
+    // so any lock would keep a whole NFT in the pool forever. Reserves are kept inside the
+    // contract, so tokens sent straight to it cannot move the share price (no inflation attack).
+
+    function test_E4_directTransfersDoNotMovePrice() external {
+        // attacker opens the pool with the smallest first deposit
+        _add(ATTACKER, 2, 1001, 0);
+        uint256 buyBefore = ex.getPrice_currencyToToken(_one(ID), _one(1))[0];
+        uint256 sellBefore = ex.getPrice_tokenToCurrency(_one(ID), _one(1))[0];
+
+        // then sends currency straight to the exchange to inflate the share price
+        vm.prank(ATTACKER);
+        cur.transfer(address(ex), 1e30 - 1001);
+        // and cannot send NFTs without going through the exchange logic
+        vm.prank(ATTACKER);
+        vm.expectRevert();
+        nft.safeTransferFrom(ATTACKER, address(ex), ID, 1, "");
+
+        assertEq(ex.getCurrencyReserves(_one(ID))[0], 1001);
+        assertEq(ex.getPrice_currencyToToken(_one(ID), _one(1))[0], buyBefore);
+        assertEq(ex.getPrice_tokenToCurrency(_one(ID), _one(1))[0], sellBefore);
+
+        // an honest deposit at the pool price still gets its fair share
+        _add(HONEST, 10, 1e30, 0);
+        assertEq(ex.balanceOf(HONEST, ID), 10 * 1001 / 2);
+    }
+
+    function test_E4_lastLpTakesEverything() external {
+        _add(VICTIM, 1, 100e18, 0);
+        uint256 lp = ex.balanceOf(VICTIM, ID);
+        assertEq(lp, 100e18); // nothing locked
+        _remove(VICTIM, lp);
+        assertEq(nft.balanceOf(address(ex), ID), 0);
+        assertEq(ex.getCurrencyReserves(_one(ID))[0], 0);
+        assertEq(nft.balanceOf(VICTIM, ID), 1_000_000);
+        assertEq(cur.balanceOf(VICTIM), 1e30);
     }
 
     // ---------- N-3 ----------
