@@ -2,20 +2,20 @@
 pragma solidity ^0.8.4;
 
 import {IERC1155} from "@0xsequence/erc-1155/contracts/interfaces/IERC1155.sol";
-import {INiftyswapExchange20} from "src/contracts/interfaces/INiftyswapExchange20.sol";
-import {NiftyswapFactory20} from "src/contracts/exchange/NiftyswapFactory20.sol";
+import {IFnbswapExchange20} from "src/contracts/interfaces/IFnbswapExchange20.sol";
+import {FnbswapFactory20} from "src/contracts/exchange/FnbswapFactory20.sol";
 import {ERC1155Mock} from "src/contracts/mocks/ERC1155Mock.sol";
 import {ERC20TokenMock} from "src/contracts/mocks/ERC20TokenMock.sol";
-import {Niftyswap20TestHelper} from "./utils/Niftyswap20TestHelper.test.sol";
+import {Fnbswap20TestHelper} from "./utils/Fnbswap20TestHelper.test.sol";
 
-interface IEx is INiftyswapExchange20, IERC1155 {}
+interface IEx is IFnbswapExchange20, IERC1155 {}
 
 /**
- * Fanbase second audit round (2026-12) findings in upstream Niftyswap Exchange20:
+ * Fanbase second audit round (2026-12) findings in upstream Fnbswap Exchange20:
  * A-1 removing liquidity overflowed in large pools (the rounding trade multiplies reserves by the LP supply);
  * A-2 an ERC-1155 operator of the owner could add liquidity in the owner's name and spend the owner's currency.
  */
-contract FanbaseAudit7Test is Niftyswap20TestHelper {
+contract FanbaseAudit7Test is Fnbswap20TestHelper {
     uint256 constant ID = 1;
     address immutable LP1 = makeAddr("LP1");
     address immutable LP2 = makeAddr("LP2");
@@ -23,17 +23,17 @@ contract FanbaseAudit7Test is Niftyswap20TestHelper {
     address immutable VICTIM = makeAddr("VICTIM");
     address immutable ATTACKER = makeAddr("ATTACKER");
 
-    NiftyswapFactory20 factory;
+    FnbswapFactory20 factory;
     IEx ex;
     ERC1155Mock nft;
     ERC20TokenMock cur;
 
     function setUp() external {
-        factory = new NiftyswapFactory20(address(this));
+        factory = new FnbswapFactory20(address(this), address(0), 0);
         nft = new ERC1155Mock();
         cur = new ERC20TokenMock();
-        factory.createExchange(address(nft), address(cur), 10, 0); // 1% LP fee
-        ex = IEx(factory.tokensToExchange(address(nft), address(cur), 10, 0));
+        factory.createExchange(address(nft), address(cur), 10); // 1% LP fee
+        ex = IEx(factory.tokensToExchange(address(nft), address(cur), 10));
         address[5] memory u = [LP1, LP2, TRADER, VICTIM, ATTACKER];
         for (uint256 i; i < u.length; ++i) {
             vm.startPrank(u[i]);
@@ -72,7 +72,7 @@ contract FanbaseAudit7Test is Niftyswap20TestHelper {
         _add(LP1, 1000, c);
         _add(LP2, 7, c);
         vm.prank(TRADER);
-        ex.buyTokens(_one(ID), _one(3), c, block.timestamp, TRADER, new address[](0), new uint256[](0));
+        ex.buyTokens(_one(ID), _one(3), c, block.timestamp, TRADER);
     }
 
     function _checkEveryoneCanLeave(uint256 c) internal {

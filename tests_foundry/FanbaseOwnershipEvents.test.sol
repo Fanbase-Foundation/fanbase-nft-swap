@@ -3,8 +3,8 @@ pragma solidity ^0.8.4;
 
 import {Test} from "forge-std/Test.sol";
 
-import {NiftyswapFactory20} from "src/contracts/exchange/NiftyswapFactory20.sol";
-import {NiftyswapExchange20} from "src/contracts/exchange/NiftyswapExchange20.sol";
+import {FnbswapFactory20} from "src/contracts/exchange/FnbswapFactory20.sol";
+import {FnbswapExchange20} from "src/contracts/exchange/FnbswapExchange20.sol";
 import {ERC1155Mock} from "src/contracts/mocks/ERC1155Mock.sol";
 import {ERC20TokenMock} from "src/contracts/mocks/ERC20TokenMock.sol";
 
@@ -17,15 +17,16 @@ contract FanbaseOwnershipEventsTest is Test {
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event ParentOwnerChanged(address indexed previousParent, address indexed newParent);
 
-    NiftyswapFactory20 private factory;
-    NiftyswapExchange20 private exchange;
+    FnbswapFactory20 private factory;
+    FnbswapExchange20 private exchange;
 
     function setUp() external {
-        factory = new NiftyswapFactory20(address(this));
+        factory = new FnbswapFactory20(address(this), address(0), 0);
+        factory.setLpFeeAllowed(100, true); // upstream tests use a 10% LP fee
         ERC1155Mock nft = new ERC1155Mock();
         ERC20TokenMock currency = new ERC20TokenMock();
-        factory.createExchange(address(nft), address(currency), 100, 0);
-        exchange = NiftyswapExchange20(factory.tokensToExchange(address(nft), address(currency), 100, 0));
+        factory.createExchange(address(nft), address(currency), 100);
+        exchange = FnbswapExchange20(factory.tokensToExchange(address(nft), address(currency), 100));
     }
 
     function test_F3_factoryOwnershipEventHasPreviousOwner() external {
@@ -39,7 +40,7 @@ contract FanbaseOwnershipEventsTest is Test {
     }
 
     function test_F3_exchangeParentEventHasPreviousParent() external {
-        address newParent = address(new NiftyswapFactory20(address(this)));
+        address newParent = address(new FnbswapFactory20(address(this), address(0), 0));
         vm.expectEmit(true, true, false, false, address(exchange));
         emit ParentOwnerChanged(address(factory), newParent);
         exchange.changeOwnableParent(newParent);

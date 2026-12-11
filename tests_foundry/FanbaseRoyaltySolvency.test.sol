@@ -3,15 +3,15 @@ pragma solidity ^0.8.4;
 
 import {IERC1155} from "@0xsequence/erc-1155/contracts/interfaces/IERC1155.sol";
 
-import {INiftyswapExchange20} from "src/contracts/interfaces/INiftyswapExchange20.sol";
-import {NiftyswapFactory20} from "src/contracts/exchange/NiftyswapFactory20.sol";
-import {NiftyswapExchange20} from "src/contracts/exchange/NiftyswapExchange20.sol";
+import {IFnbswapExchange20} from "src/contracts/interfaces/IFnbswapExchange20.sol";
+import {FnbswapFactory20} from "src/contracts/exchange/FnbswapFactory20.sol";
+import {FnbswapExchange20} from "src/contracts/exchange/FnbswapExchange20.sol";
 import {ERC1155Mock} from "src/contracts/mocks/ERC1155Mock.sol";
 import {ERC20TokenMock} from "src/contracts/mocks/ERC20TokenMock.sol";
 
-import {Niftyswap20TestHelper} from "./utils/Niftyswap20TestHelper.test.sol";
+import {Fnbswap20TestHelper} from "./utils/Fnbswap20TestHelper.test.sol";
 
-interface IERC1155Exchange is INiftyswapExchange20, IERC1155 {}
+interface IERC1155Exchange is IFnbswapExchange20, IERC1155 {}
 
 /**
  * Fanbase F-1: when liquidity is removed with a fractional token share, the
@@ -19,7 +19,7 @@ interface IERC1155Exchange is INiftyswapExchange20, IERC1155 {}
  * royalty but left it in the currency reserve, so the same currency was owed
  * twice and the last LP to leave could not withdraw.
  */
-contract FanbaseRoyaltySolvencyTest is Niftyswap20TestHelper {
+contract FanbaseRoyaltySolvencyTest is Fnbswap20TestHelper {
     uint256 private constant LP_FEE = 100;
     uint256 private constant MAX_ROYALTY = 2500; // 25%, the exchange maximum
     uint256 private constant ID = 1;
@@ -28,18 +28,19 @@ contract FanbaseRoyaltySolvencyTest is Niftyswap20TestHelper {
     address private immutable ROYALTY = makeAddr("ROYALTY");
     address private immutable LP2 = makeAddr("LP2");
 
-    NiftyswapFactory20 private factory;
+    FnbswapFactory20 private factory;
     IERC1155Exchange private exchange;
     ERC1155Mock private nft;
     ERC20TokenMock private currency;
 
     function setUp() external {
-        factory = new NiftyswapFactory20(address(this));
+        factory = new FnbswapFactory20(address(this), address(0), 0);
+        factory.setLpFeeAllowed(100, true); // upstream tests use a 10% LP fee
         nft = new ERC1155Mock();
         currency = new ERC20TokenMock();
-        factory.createExchange(address(nft), address(currency), LP_FEE, 0);
-        exchange = IERC1155Exchange(factory.tokensToExchange(address(nft), address(currency), LP_FEE, 0));
-        NiftyswapExchange20(address(exchange)).setRoyaltyInfo(MAX_ROYALTY, ROYALTY);
+        factory.createExchange(address(nft), address(currency), LP_FEE);
+        exchange = IERC1155Exchange(factory.tokensToExchange(address(nft), address(currency), LP_FEE));
+        FnbswapExchange20(address(exchange)).setRoyaltyInfo(MAX_ROYALTY, ROYALTY);
 
         address[3] memory users = [OPERATOR, USER, LP2];
         for (uint256 i; i < users.length; ++i) {

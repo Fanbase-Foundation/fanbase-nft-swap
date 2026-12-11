@@ -2,40 +2,40 @@
 pragma solidity ^0.8.4;
 
 import {IERC1155} from "@0xsequence/erc-1155/contracts/interfaces/IERC1155.sol";
-import {INiftyswapExchange20} from "src/contracts/interfaces/INiftyswapExchange20.sol";
-import {NiftyswapFactory20} from "src/contracts/exchange/NiftyswapFactory20.sol";
-import {NiftyswapExchange20} from "src/contracts/exchange/NiftyswapExchange20.sol";
+import {IFnbswapExchange20} from "src/contracts/interfaces/IFnbswapExchange20.sol";
+import {FnbswapFactory20} from "src/contracts/exchange/FnbswapFactory20.sol";
+import {FnbswapExchange20} from "src/contracts/exchange/FnbswapExchange20.sol";
 import {ERC1155Mock} from "src/contracts/mocks/ERC1155Mock.sol";
 import {ERC1155RoyaltyMock} from "src/contracts/mocks/ERC1155RoyaltyMock.sol";
 import {ERC20TokenMock} from "src/contracts/mocks/ERC20TokenMock.sol";
-import {Niftyswap20TestHelper} from "./utils/Niftyswap20TestHelper.test.sol";
+import {Fnbswap20TestHelper} from "./utils/Fnbswap20TestHelper.test.sol";
 
-interface IEx is INiftyswapExchange20, IERC1155 {}
+interface IEx is IFnbswapExchange20, IERC1155 {}
 
 /**
- * Fanbase audit 2026-12 findings in upstream Niftyswap Exchange20:
- * N-1 adding liquidity had no lower bound (sandwich, 0 LP minted);
+ * Fanbase audit 2026-12 findings in upstream Fnbswap Exchange20:
+ * N-1 adding liquidity had no lower bound (sandwich, 0 LP minted), fixed as M-1 with a minimum currency;
  * N-2 a removal could leave LP supply with a zero currency reserve, bricking the pool;
  * N-3 royalties credited to address(0) were stuck forever.
  */
-contract FanbaseAuditFixesTest is Niftyswap20TestHelper {
+contract FanbaseAuditFixesTest is Fnbswap20TestHelper {
     uint256 constant LP_FEE = 10; // 1%
     uint256 constant ID = 1;
     address immutable ATTACKER = makeAddr("ATTACKER");
     address immutable VICTIM = makeAddr("VICTIM");
     address immutable HONEST = makeAddr("HONEST");
 
-    NiftyswapFactory20 factory;
+    FnbswapFactory20 factory;
     IEx ex;
     ERC1155Mock nft;
     ERC20TokenMock cur;
 
     function setUp() external {
-        factory = new NiftyswapFactory20(address(this));
+        factory = new FnbswapFactory20(address(this), address(0), 0);
         nft = new ERC1155Mock();
         cur = new ERC20TokenMock();
-        factory.createExchange(address(nft), address(cur), LP_FEE, 0);
-        ex = IEx(factory.tokensToExchange(address(nft), address(cur), LP_FEE, 0));
+        factory.createExchange(address(nft), address(cur), LP_FEE);
+        ex = IEx(factory.tokensToExchange(address(nft), address(cur), LP_FEE));
         address[3] memory u = [ATTACKER, VICTIM, HONEST];
         for (uint256 i; i < 3; ++i) {
             nft.mintMock(u[i], ID, 1_000_000, "");
@@ -52,11 +52,11 @@ contract FanbaseAuditFixesTest is Niftyswap20TestHelper {
         a[0] = v;
     }
 
-    function _add(address who, uint256 tokens, uint256 maxCurrency, uint256 minLp) internal {
+    function _add(address who, uint256 tokens, uint256 maxCurrency, uint256 minCurrency) internal {
         vm.prank(who);
         nft.safeBatchTransferFrom(
             who, address(ex), _one(ID), _one(tokens),
-            encodeAddLiquidity(_one(maxCurrency), _one(minLp), block.timestamp)
+            encodeAddLiquidity(_one(maxCurrency), _one(minCurrency), block.timestamp)
         );
     }
 
@@ -71,31 +71,38 @@ contract FanbaseAuditFixesTest is Niftyswap20TestHelper {
         vm.prank(who);
         nft.safeBatchTransferFrom(
             who, address(ex), _one(ID), _one(tokens),
-            encodeSellTokens(who, 0, new address[](0), new uint256[](0), block.timestamp)
+            encodeSellTokens(who, 0, block.timestamp)
         );
     }
 
-    // ---------- N-1 ----------
+    // ---------- M-1 ----------
 
-    function test_N1_minLiquidityStopsSandwich() external {
-        _add(HONEST, 10, 1000e18, 0); // about 100e18 per token, LP supply 1000e18
-        // the victim expects about 1000e18 LP for 10 tokens and accepts 1% less
+    function test_M1_minCurrencyStopsSandwich() external {
+        _add(HONEST, 10, 1000e18, 0); // about 100e18 per token
+        // the victim expects to pay about 1000e18 for 10 tokens and accepts 1% either way
         _sell(ATTACKER, 90); // front-run crashes the price
-        vm.expectRevert(bytes("NE20#33"));
+        vm.expectRevert(bytes("NE20#38"));
         _add(VICTIM, 10, 1010e18, 990e18);
     }
 
-    function test_N1_addAtFairPriceStillWorks() external {
+    function test_M1_addAtFairPriceStillWorks() external {
         _add(HONEST, 10, 1000e18, 0);
         _add(VICTIM, 10, 1010e18, 990e18);
         assertGe(ex.balanceOf(VICTIM, ID), 990e18);
     }
 
-    function test_N1_zeroLiquidityNeverMinted() external {
+    function test_M1_minCurrencyIsInclusive() external {
+        _add(HONEST, 10, 1000e18, 0);
+        // the exact amount the pool asks for is accepted as the minimum
+        uint256 need = 1000e18 * 10 / 10;
+        _add(VICTIM, 10, need, need);
+    }
+
+    function test_zeroLiquidityNeverMinted() external {
         _add(ATTACKER, 1, 1000, 0);
         _sell(ATTACKER, 100_000); // currency reserve pushed to a few wei
         // depositing one token is now worth less than one LP unit
-        vm.expectRevert(bytes("NE20#33"));
+        vm.expectRevert(bytes("NE20#39"));
         _add(VICTIM, 1, 1e18, 0);
     }
 
@@ -121,7 +128,7 @@ contract FanbaseAuditFixesTest is Niftyswap20TestHelper {
     // ---------- N-3 ----------
 
     function test_N3_zeroRoyaltyRecipientRejected() external {
-        NiftyswapExchange20 e = NiftyswapExchange20(address(ex));
+        FnbswapExchange20 e = FnbswapExchange20(address(ex));
         vm.expectRevert(bytes("NE20#35"));
         e.setRoyaltyInfo(100, address(0));
         // switching royalty off without a recipient is fine
@@ -131,8 +138,8 @@ contract FanbaseAuditFixesTest is Niftyswap20TestHelper {
     function test_N3_erc2981ZeroRecipientCreditsNothing() external {
         ERC1155RoyaltyMock rnft = new ERC1155RoyaltyMock();
         rnft.setFee(1000); // 10% to address(0)
-        factory.createExchange(address(rnft), address(cur), LP_FEE, 0);
-        IEx rex = IEx(factory.tokensToExchange(address(rnft), address(cur), LP_FEE, 0));
+        factory.createExchange(address(rnft), address(cur), LP_FEE);
+        IEx rex = IEx(factory.tokensToExchange(address(rnft), address(cur), LP_FEE));
         rnft.mintMock(HONEST, ID, 100, "");
         vm.startPrank(HONEST);
         rnft.setApprovalForAll(address(rex), true);
@@ -141,7 +148,7 @@ contract FanbaseAuditFixesTest is Niftyswap20TestHelper {
             HONEST, address(rex), _one(ID), _one(50),
             encodeAddLiquidity(_one(5000e18), _one(0), block.timestamp)
         );
-        rex.buyTokens(_one(ID), _one(5), 1e24, block.timestamp, HONEST, new address[](0), new uint256[](0));
+        rex.buyTokens(_one(ID), _one(5), 1e24, block.timestamp, HONEST);
         vm.stopPrank();
         assertEq(rex.getRoyaltiesNumerator(address(0)), 0);
     }

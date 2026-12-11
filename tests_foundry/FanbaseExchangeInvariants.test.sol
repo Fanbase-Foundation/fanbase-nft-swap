@@ -4,31 +4,31 @@ pragma solidity ^0.8.4;
 import {Test} from "forge-std/Test.sol";
 import {IERC1155} from "@0xsequence/erc-1155/contracts/interfaces/IERC1155.sol";
 
-import {INiftyswapExchange20} from "src/contracts/interfaces/INiftyswapExchange20.sol";
-import {NiftyswapFactory20} from "src/contracts/exchange/NiftyswapFactory20.sol";
-import {NiftyswapExchange20} from "src/contracts/exchange/NiftyswapExchange20.sol";
+import {IFnbswapExchange20} from "src/contracts/interfaces/IFnbswapExchange20.sol";
+import {FnbswapFactory20} from "src/contracts/exchange/FnbswapFactory20.sol";
+import {FnbswapExchange20} from "src/contracts/exchange/FnbswapExchange20.sol";
 import {ERC1155Mock} from "src/contracts/mocks/ERC1155Mock.sol";
 import {ERC20TokenMock} from "src/contracts/mocks/ERC20TokenMock.sol";
 
-import {Niftyswap20TestHelper} from "./utils/Niftyswap20TestHelper.test.sol";
+import {Fnbswap20TestHelper} from "./utils/Fnbswap20TestHelper.test.sol";
 
-interface IExchange is INiftyswapExchange20, IERC1155 {}
+interface IExchange is IFnbswapExchange20, IERC1155 {}
 
 /// random add / remove / buy / sell / royalty payouts by three users on two token ids
-contract ExchangeHandler is Niftyswap20TestHelper {
+contract ExchangeHandler is Fnbswap20TestHelper {
     IExchange public ex;
     ERC1155Mock public nft;
     ERC20TokenMock public currency;
     address public royalty;
-    address public extraFee;
+    address public treasury;
     address[3] public users;
 
-    constructor(IExchange ex_, ERC1155Mock nft_, ERC20TokenMock currency_, address royalty_, address extra_) {
+    constructor(IExchange ex_, ERC1155Mock nft_, ERC20TokenMock currency_, address royalty_, address treasury_) {
         ex = ex_;
         nft = nft_;
         currency = currency_;
         royalty = royalty_;
-        extraFee = extra_;
+        treasury = treasury_;
         users = [makeAddr("u0"), makeAddr("u1"), makeAddr("u2")];
         for (uint256 i; i < 3; ++i) {
             nft.mintMock(users[i], 1, 1000, "");
@@ -69,18 +69,12 @@ contract ExchangeHandler is Niftyswap20TestHelper {
         ) {} catch {}
     }
 
-    function buy(uint256 u, uint256 id, uint256 n, bool withExtraFee) external {
+    function buy(uint256 u, uint256 id, uint256 n) external {
         address who = users[u % 3];
         id = (id % 2) + 1;
         n = bound(n, 1, 20);
-        address[] memory r = new address[](withExtraFee ? 1 : 0);
-        uint256[] memory f = new uint256[](withExtraFee ? 1 : 0);
-        if (withExtraFee) {
-            r[0] = extraFee;
-            f[0] = 1e15;
-        }
         vm.prank(who);
-        try ex.buyTokens(_one(id), _one(n), 1e30, block.timestamp, who, r, f) {} catch {}
+        try ex.buyTokens(_one(id), _one(n), 1e30, block.timestamp, who) {} catch {}
     }
 
     function sell(uint256 u, uint256 id, uint256 n) external {
@@ -88,17 +82,15 @@ contract ExchangeHandler is Niftyswap20TestHelper {
         id = (id % 2) + 1;
         n = bound(n, 1, 20);
         if (nft.balanceOf(who, id) < n) return;
-        address[] memory none = new address[](0);
-        uint256[] memory noFee = new uint256[](0);
         vm.prank(who);
         try nft.safeBatchTransferFrom(
-            who, address(ex), _one(id), _one(n), encodeSellTokens(who, 0, none, noFee, block.timestamp)
+            who, address(ex), _one(id), _one(n), encodeSellTokens(who, 0, block.timestamp)
         ) {} catch {}
     }
 
     function payRoyalties() external {
         ex.sendRoyalties(royalty);
-        ex.sendRoyalties(extraFee);
+        ex.sendRoyalties(treasury);
     }
 
     function warp(uint256 s) external {
@@ -107,7 +99,7 @@ contract ExchangeHandler is Niftyswap20TestHelper {
 }
 
 /**
- * Exchange invariants under random use with the maximum royalty (25%):
+ * Exchange invariants under random use with the maximum royalty (25%) and platform fee (5%):
  * - the exchange always holds enough currency for every reserve and every royalty owed;
  * - it holds exactly the tokens of its reserves;
  * - LP balances add up to the LP supply of each id.
@@ -118,17 +110,18 @@ contract FanbaseExchangeInvariantsTest is Test {
     ERC1155Mock nft;
     ERC20TokenMock currency;
     address royalty = makeAddr("royalty");
-    address extraFee = makeAddr("extraFee");
+    address treasury = makeAddr("treasury");
 
     function setUp() external {
-        NiftyswapFactory20 factory = new NiftyswapFactory20(address(this));
+        FnbswapFactory20 factory = new FnbswapFactory20(address(this), treasury, 500); // maximum platform fee
+        factory.setLpFeeAllowed(100, true); // upstream tests use a 10% LP fee
         nft = new ERC1155Mock();
         currency = new ERC20TokenMock();
-        factory.createExchange(address(nft), address(currency), 100, 0);
-        ex = IExchange(factory.tokensToExchange(address(nft), address(currency), 100, 0));
-        NiftyswapExchange20(address(ex)).setRoyaltyInfo(2500, royalty);
+        factory.createExchange(address(nft), address(currency), 100);
+        ex = IExchange(factory.tokensToExchange(address(nft), address(currency), 100));
+        FnbswapExchange20(address(ex)).setRoyaltyInfo(2500, royalty);
 
-        handler = new ExchangeHandler(ex, nft, currency, royalty, extraFee);
+        handler = new ExchangeHandler(ex, nft, currency, royalty, treasury);
         targetContract(address(handler));
     }
 
@@ -140,7 +133,7 @@ contract FanbaseExchangeInvariantsTest is Test {
 
     function invariant_currencyCoversReservesAndRoyalties() external {
         uint256[] memory r = ex.getCurrencyReserves(_ids());
-        uint256 owed = (r[0] + r[1]) * 10000 + ex.getRoyaltiesNumerator(royalty) + ex.getRoyaltiesNumerator(extraFee);
+        uint256 owed = (r[0] + r[1]) * 10000 + ex.getRoyaltiesNumerator(royalty) + ex.getRoyaltiesNumerator(treasury);
         assertGe(currency.balanceOf(address(ex)) * 10000, owed);
     }
 

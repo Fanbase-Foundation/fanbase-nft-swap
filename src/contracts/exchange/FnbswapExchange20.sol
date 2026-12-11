@@ -1,19 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Fanbase (2026): renamed from NiftyswapExchange20; see the "Fanbase fix" comments:
+// - F-1: the royalty from the rounding trade in _removeLiquidity is also taken out of the currency reserve;
+// - M-1: adding liquidity takes a minimum currency amount per id (AddLiquidityObj.minCurrency), so with
+//   maxCurrency the price is bounded on both sides like Uniswap amountMin; 0 LP is never minted;
+// - N-2: removing liquidity cannot leave LP tokens with a zero currency reserve;
+// - N-3: no royalty is credited to address(0);
+// - A-1: getSellPrice multiplies and divides at full precision, so removing liquidity cannot overflow;
+// - A-2: only the token owner (not an approved operator) can add liquidity, since the owner pays currency;
+// - L-1: currency transfers use OpenZeppelin SafeERC20, which also checks that the currency has code;
+// - platform fee: every buy and sell pays the factory platform fee, credited like a royalty;
+// - removed: extra fees named by the caller of a trade, and the DepositTokens receive method.
 pragma solidity ^0.8.4;
 
-import {INiftyswapExchange} from "../interfaces/INiftyswapExchange.sol";
+import {IFnbswapExchange20} from "../interfaces/IFnbswapExchange20.sol";
 import {ReentrancyGuard} from "../utils/ReentrancyGuard.sol";
+import {DelegatedOwnable} from "../utils/DelegatedOwnable.sol";
+import {IERC2981} from "../interfaces/IERC2981.sol";
+import {IERC1155Metadata} from "../interfaces/IERC1155Metadata.sol";
+import {IDelegatedERC1155Metadata} from "../interfaces/IDelegatedERC1155Metadata.sol";
+import {IERC20} from "@0xsequence/erc-1155/contracts/interfaces/IERC20.sol";
 import {IERC165} from "@0xsequence/erc-1155/contracts/interfaces/IERC165.sol";
 import {IERC1155} from "@0xsequence/erc-1155/contracts/interfaces/IERC1155.sol";
 import {IERC1155TokenReceiver} from "@0xsequence/erc-1155/contracts/interfaces/IERC1155TokenReceiver.sol";
 import {ERC1155MintBurn} from "@0xsequence/erc-1155/contracts/tokens/ERC1155/ERC1155MintBurn.sol";
+import {IERC20 as IERC20OZ} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {IFnbswapFactory20} from "../interfaces/IFnbswapFactory20.sol";
 
 /**
  * This Uniswap-like implementation supports ERC-1155 standard tokens
- * with an ERC-1155 based token used as a currency instead of Ether.
- *
- * See https://github.com/0xsequence/erc20-meta-token for a generalized
- * ERC-20 => ERC-1155 token wrapper
+ * with an ERC-20 based token used as a currency instead of Ether.
  *
  * Liquidity tokens are also ERC-1155 tokens you can find the ERC-1155
  * implementation used here:
@@ -22,19 +38,37 @@ import {ERC1155MintBurn} from "@0xsequence/erc-1155/contracts/tokens/ERC1155/ERC
  * @dev Like Uniswap, tokens with 0 decimals and low supply are susceptible to significant rounding
  * errors when it comes to removing liquidity, possibly preventing them to be withdrawn without
  * some collaboration between liquidity providers.
+ *
+ * @dev ERC-777 tokens may be vulnerable if used as currency in Fnbswap. Please review the code
+ * carefully before using it with ERC-777 tokens.
  */
-contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchange {
+contract FnbswapExchange20 is
+    ReentrancyGuard,
+    ERC1155MintBurn,
+    IFnbswapExchange20,
+    IERC1155Metadata,
+    DelegatedOwnable
+{
+    using SafeERC20 for IERC20OZ;
+
     // Variables
-    IERC1155 internal token; // address of the ERC-1155 token contract
-    IERC1155 internal currency; // address of the ERC-1155 currency used for exchange
-    bool internal currencyPoolBanned; // Whether the currency token ID can have a pool or not
-    address internal factory; // address for the factory that created this contract
-    uint256 internal currencyID; // ID of currency token in ERC-1155 currency contract
-    uint256 internal constant FEE_MULTIPLIER = 995; // Multiplier that calculates the fee (1.0%)
+    IERC1155 internal immutable token; // address of the ERC-1155 token contract
+    address internal immutable currency; // address of the ERC-20 currency used for exchange
+    address internal immutable factory; // address for the factory that created this contract
+    uint256 internal immutable FEE_MULTIPLIER; // multiplier that calculates the LP fee (1.0%)
+
+    // Royalty variables
+    bool internal immutable IS_ERC2981; // whether token contract supports ERC-2981
+    uint256 internal globalRoyaltyFee; // global royalty fee multiplier if ERC2981 is not used
+    address internal globalRoyaltyRecipient; // global royalty fee recipient if ERC2981 is not used
 
     // Mapping variables
     mapping(uint256 => uint256) internal totalSupplies; // Liquidity pool token supply per Token id
     mapping(uint256 => uint256) internal currencyReserves; // currency Token reserve per Token id
+    mapping(address => uint256) internal royaltiesNumerator; // Mapping tracking how much royalties can be claimed per address
+
+    uint256 internal constant ROYALTIES_DENOMINATOR = 10000;
+    uint256 internal constant MAX_ROYALTY = ROYALTIES_DENOMINATOR / 4;
 
     //
     // Constructor
@@ -42,23 +76,47 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
 
     /**
      * @notice Create instance of exchange contract with respective token and currency token
+     * @dev If token supports ERC-2981, then royalty fee will be queried per token on the
+     * token contract. Else royalty fee will need to be manually set by admin.
      * @param _tokenAddr     The address of the ERC-1155 Token
-     * @param _currencyAddr  The address of the ERC-1155 currency Token
-     * @param _currencyID    The ID of the ERC-1155 currency Token
+     * @param _currencyAddr  The address of the ERC-20 currency Token
+     * @param _currencyAddr  Address of the admin, which should be the same as the factory owner
+     * @param _lpFee    Fee that will go to LPs.
+     * Number between 0 and 1000, where 10 is 1.0% and 100 is 10%.
      */
-    constructor(address _tokenAddr, address _currencyAddr, uint256 _currencyID) {
+    constructor(address _tokenAddr, address _currencyAddr, uint256 _lpFee) DelegatedOwnable(msg.sender) {
         require(
-            address(_tokenAddr) != address(0) && _currencyAddr != address(0),
-            "NE#01" // NiftyswapExchange#constructor:INVALID_INPUT
+            _tokenAddr != address(0) && _currencyAddr != address(0),
+            "NE20#1" // FnbswapExchange20#constructor:INVALID_INPUT
         );
+        require(
+            _lpFee <= 1000,
+            "NE20#2" // FnbswapExchange20#constructor:INVALID_LP_FEE
+        );
+
         factory = msg.sender;
         token = IERC1155(_tokenAddr);
-        currency = IERC1155(_currencyAddr);
-        currencyID = _currencyID;
+        currency = _currencyAddr;
+        FEE_MULTIPLIER = 1000 - _lpFee;
 
-        // If token and currency are the same contract,
-        // need to prevent currency/currency pool to be created.
-        currencyPoolBanned = _currencyAddr == _tokenAddr ? true : false;
+        // If global royalty, lets check for ERC-2981 support
+        try IERC1155(_tokenAddr).supportsInterface(type(IERC2981).interfaceId) returns (bool supported) {
+            IS_ERC2981 = supported;
+        } catch {} // solhint-disable-line no-empty-blocks
+    }
+
+    //
+    // Metadata Functions
+    //
+
+    /**
+     * @notice A distinct Uniform Resource Identifier (URI) for a given token.
+     * @dev URIs are defined in RFC 3986.
+     * The URI MUST point to a JSON file that conforms to the "ERC-1155 Metadata URI JSON Schema".
+     * @return URI string
+     */
+    function uri(uint256 _id) external view override returns (string memory) {
+        return IDelegatedERC1155Metadata(factory).metadataProvider().uri(_id);
     }
 
     //
@@ -67,16 +125,6 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
 
     /**
      * @notice Convert currency tokens to Tokens _id and transfers Tokens to recipient.
-     * @dev User specifies MAXIMUM inputs (_maxCurrency) and EXACT outputs.
-     * @dev Assumes that all trades will be successful, or revert the whole tx
-     * @dev Exceeding currency tokens sent will be refunded to recipient
-     * @dev Sorting IDs is mandatory for efficient way of preventing duplicated IDs (which would lead to exploit)
-     * @param _tokenIds             Array of Tokens ID that are bought
-     * @param _tokensBoughtAmounts  Amount of Tokens id bought for each corresponding Token id in _tokenIds
-     * @param _maxCurrency          Total maximum amount of currency tokens to spend for all Token ids
-     * @param _deadline             Timestamp after which this transaction will be reverted
-     * @param _recipient            The address that receives output Tokens and refund
-     * @return currencySold How much currency was actually sold.
      */
     function _currencyToToken(
         uint256[] memory _tokenIds,
@@ -87,7 +135,7 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
     ) internal nonReentrant returns (uint256[] memory currencySold) {
         // Input validation
         // solhint-disable-next-line not-rely-on-time
-        require(_deadline >= block.timestamp, "NE#02"); // NiftyswapExchange#_currencyToToken: DEADLINE_EXCEEDED
+        require(_deadline >= block.timestamp, "NE20#3"); // FnbswapExchange20#_currencyToToken: DEADLINE_EXCEEDED
 
         // Number of Token IDs to deposit
         uint256 nTokens = _tokenIds.length;
@@ -95,12 +143,12 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
 
         // Initialize variables
         currencySold = new uint256[](nTokens); // Amount of currency tokens sold per ID
-        uint256[] memory tokenReserves = new uint256[](nTokens); // Amount of tokens in reserve for each Token id
 
         // Get token reserves
-        tokenReserves = _getTokenReserves(_tokenIds);
+        uint256[] memory tokenReserves = _getTokenReserves(_tokenIds);
+        (address feeRecipient, uint256 fee) = IFnbswapFactory20(factory).platformFeeInfo();
 
-        // Assumes he currency Tokens are already received by contract, but not
+        // Assumes the currency Tokens are already received by contract, but not
         // the Tokens Ids
 
         // Remove liquidity for each Token ID in _tokenIds
@@ -110,7 +158,7 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             uint256 amountBought = _tokensBoughtAmounts[i];
             uint256 tokenReserve = tokenReserves[i];
 
-            require(amountBought > 0, "NE#03"); // NiftyswapExchange#_currencyToToken: NULL_TOKENS_BOUGHT
+            require(amountBought > 0, "NE20#4"); // FnbswapExchange20#_currencyToToken: NULL_TOKENS_BOUGHT
 
             // Load currency token and Token _id reserves
             uint256 currencyReserve = currencyReserves[idBought];
@@ -120,24 +168,38 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             // no adjustment to the inputs is needed
             uint256 currencyAmount = getBuyPrice(amountBought, currencyReserve, tokenReserve);
 
+            // If royalty, increase amount buyer will need to pay after LP fees were calculated
+            // Note: Royalty will be a bit higher since LF fees are added first
+            (address royaltyRecipient, uint256 royaltyAmount) = getRoyaltyInfo(idBought, currencyAmount);
+            if (royaltyAmount > 0) {
+                royaltiesNumerator[royaltyRecipient] += royaltyAmount * ROYALTIES_DENOMINATOR;
+            }
+
+            // Platform fee, paid on top like the royalty
+            uint256 platformAmount = currencyAmount * fee / ROYALTIES_DENOMINATOR;
+            if (platformAmount > 0) {
+                royaltiesNumerator[feeRecipient] += platformAmount * ROYALTIES_DENOMINATOR;
+            }
+
             // Calculate currency token amount to refund (if any) where whatever is not used will be returned
             // Will throw if total cost exceeds _maxCurrency
-            totalRefundCurrency -= currencyAmount;
+            totalRefundCurrency -= currencyAmount + royaltyAmount + platformAmount;
 
             // Append Token id, Token id amount and currency token amount to tracking arrays
-            currencySold[i] = currencyAmount;
+            currencySold[i] = currencyAmount + royaltyAmount + platformAmount;
 
-            // Update individual currency reseve amount
+            // Update individual currency reseve amount (royalty is not added to liquidity)
             currencyReserves[idBought] = currencyReserve + currencyAmount;
-        }
-
-        // Refund currency token if any
-        if (totalRefundCurrency > 0) {
-            currency.safeTransferFrom(address(this), _recipient, currencyID, totalRefundCurrency, "");
         }
 
         // Send Tokens all tokens purchased
         token.safeBatchTransferFrom(address(this), _recipient, _tokenIds, _tokensBoughtAmounts, "");
+
+        // Refund currency token if any
+        if (totalRefundCurrency > 0) {
+            IERC20OZ(currency).safeTransfer(_recipient, totalRefundCurrency);
+        }
+
         return currencySold;
     }
 
@@ -146,16 +208,16 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
      * @param _assetBoughtAmount  Amount of Tokens being bought.
      * @param _assetSoldReserve   Amount of currency tokens in exchange reserves.
      * @param _assetBoughtReserve Amount of Tokens (output type) in exchange reserves.
-     * @return price Amount of currency tokens to send to Niftyswap.
+     * @return price Amount of currency tokens to send to Fnbswap.
      */
     function getBuyPrice(uint256 _assetBoughtAmount, uint256 _assetSoldReserve, uint256 _assetBoughtReserve)
         public
-        pure
+        view
         override
         returns (uint256 price)
     {
         // Reserves must not be empty
-        require(_assetSoldReserve > 0 && _assetBoughtReserve > 0, "NE#04"); // NiftyswapExchange#getBuyPrice: EMPTY_RESERVE
+        require(_assetSoldReserve > 0 && _assetBoughtReserve > 0, "NE20#5"); // FnbswapExchange20#getBuyPrice: EMPTY_RESERVE
 
         // Calculate price with fee
         uint256 numerator = _assetSoldReserve * _assetBoughtAmount * 1000;
@@ -165,15 +227,35 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
     }
 
     /**
+     * @dev Pricing function used for converting currency token to Tokens (including royalty and platform fee)
+     * @param _tokenId            Id ot token being bought
+     * @param _assetBoughtAmount  Amount of Tokens being bought.
+     * @param _assetSoldReserve   Amount of currency tokens in exchange reserves.
+     * @param _assetBoughtReserve Amount of Tokens (output type) in exchange reserves.
+     * @return price Amount of currency tokens to send to Fnbswap.
+     */
+    function getBuyPriceWithRoyalty(
+        uint256 _tokenId,
+        uint256 _assetBoughtAmount,
+        uint256 _assetSoldReserve,
+        uint256 _assetBoughtReserve
+    ) public view override returns (uint256 price) {
+        uint256 cost = getBuyPrice(_assetBoughtAmount, _assetSoldReserve, _assetBoughtReserve);
+        (, uint256 royaltyAmount) = getRoyaltyInfo(_tokenId, cost);
+        (, uint256 fee) = IFnbswapFactory20(factory).platformFeeInfo();
+        return cost + royaltyAmount + cost * fee / ROYALTIES_DENOMINATOR;
+    }
+
+    /**
      * @notice Convert Tokens _id to currency tokens and transfers Tokens to recipient.
      * @dev User specifies EXACT Tokens _id sold and MINIMUM currency tokens received.
      * @dev Assumes that all trades will be valid, or the whole tx will fail
      * @dev Sorting _tokenIds is mandatory for efficient way of preventing duplicated IDs (which would lead to errors)
-     * @param _tokenIds          Array of Token IDs that are sold
-     * @param _tokensSoldAmounts Array of Amount of Tokens sold for each id in _tokenIds.
-     * @param _minCurrency       Minimum amount of currency tokens to receive
-     * @param _deadline          Timestamp after which this transaction will be reverted
-     * @param _recipient         The address that receives output currency tokens.
+     * @param _tokenIds           Array of Token IDs that are sold
+     * @param _tokensSoldAmounts  Array of Amount of Tokens sold for each id in _tokenIds.
+     * @param _minCurrency        Minimum amount of currency tokens to receive
+     * @param _deadline           Timestamp after which this transaction will be reverted
+     * @param _recipient          The address that receives output currency tokens.
      * @return currencyBought How much currency was actually purchased.
      */
     function _tokenToCurrency(
@@ -188,15 +270,15 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
 
         // Input validation
         // solhint-disable-next-line not-rely-on-time
-        require(_deadline >= block.timestamp, "NE#05"); // NiftyswapExchange#_tokenToCurrency: DEADLINE_EXCEEDED
+        require(_deadline >= block.timestamp, "NE20#6"); // FnbswapExchange20#_tokenToCurrency: DEADLINE_EXCEEDED
 
         // Initialize variables
         uint256 totalCurrency = 0; // Total amount of currency tokens to transfer
         currencyBought = new uint256[](nTokens);
-        uint256[] memory tokenReserves = new uint256[](nTokens);
 
         // Get token reserves
-        tokenReserves = _getTokenReserves(_tokenIds);
+        uint256[] memory tokenReserves = _getTokenReserves(_tokenIds);
+        (address feeRecipient, uint256 fee) = IFnbswapFactory20(factory).platformFeeInfo();
 
         // Assumes the Tokens ids are already received by contract, but not
         // the Tokens Ids. Will return cards not sold if invalid price.
@@ -209,7 +291,7 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             uint256 tokenReserve = tokenReserves[i];
 
             // If 0 tokens send for this ID, revert
-            require(amountSold > 0, "NE#06"); // NiftyswapExchange#_tokenToCurrency: NULL_TOKENS_SOLD
+            require(amountSold > 0, "NE20#7"); // FnbswapExchange20#_tokenToCurrency: NULL_TOKENS_SOLD
 
             // Load currency token and Token _id reserves
             uint256 currencyReserve = currencyReserves[idSold];
@@ -219,22 +301,34 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             // Don't need to add it for currencyReserve because the amount is added after this calculation
             uint256 currencyAmount = getSellPrice(amountSold, tokenReserve - amountSold, currencyReserve);
 
-            // Increase cost of transaction
-            totalCurrency += currencyAmount;
+            // If royalty, substract amount seller will receive after LP fees were calculated
+            // Note: Royalty will be a bit lower since LF fees are substracted first
+            (address royaltyRecipient, uint256 royaltyAmount) = getRoyaltyInfo(idSold, currencyAmount);
+            if (royaltyAmount > 0) {
+                royaltiesNumerator[royaltyRecipient] += royaltyAmount * ROYALTIES_DENOMINATOR;
+            }
+
+            // Platform fee, taken out of what the seller receives like the royalty
+            uint256 platformAmount = currencyAmount * fee / ROYALTIES_DENOMINATOR;
+            if (platformAmount > 0) {
+                royaltiesNumerator[feeRecipient] += platformAmount * ROYALTIES_DENOMINATOR;
+            }
+
+            // Increase total amount of currency to receive (minus royalty and platform fee)
+            totalCurrency += currencyAmount - royaltyAmount - platformAmount;
 
             // Update individual currency reseve amount
             currencyReserves[idSold] = currencyReserve - currencyAmount;
 
             // Append Token id, Token id amount and currency token amount to tracking arrays
-            currencyBought[i] = currencyAmount;
+            currencyBought[i] = currencyAmount - royaltyAmount - platformAmount;
         }
 
         // If minCurrency is not met
-        require(totalCurrency >= _minCurrency, "NE#07"); // NiftyswapExchange#_tokenToCurrency: INSUFFICIENT_CURRENCY_AMOUNT
+        require(totalCurrency >= _minCurrency, "NE20#8"); // FnbswapExchange20#_tokenToCurrency: INSUFFICIENT_CURRENCY_AMOUNT
 
         // Transfer currency here
-        currency.safeTransferFrom(address(this), _recipient, currencyID, totalCurrency, "");
-
+        IERC20OZ(currency).safeTransfer(_recipient, totalCurrency);
         return currencyBought;
     }
 
@@ -243,22 +337,85 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
      * @param _assetSoldAmount    Amount of Tokens being sold.
      * @param _assetSoldReserve   Amount of Tokens in exchange reserves.
      * @param _assetBoughtReserve Amount of currency tokens in exchange reserves.
-     * @return price Amount of currency tokens to receive from Niftyswap.
+     * @return price Amount of currency tokens to receive from Fnbswap.
      */
     function getSellPrice(uint256 _assetSoldAmount, uint256 _assetSoldReserve, uint256 _assetBoughtReserve)
         public
-        pure
+        view
         override
         returns (uint256 price)
     {
         //Reserves must not be empty
-        require(_assetSoldReserve > 0 && _assetBoughtReserve > 0, "NE#08"); // NiftyswapExchange#getSellPrice: EMPTY_RESERVE
+        require(_assetSoldReserve > 0 && _assetBoughtReserve > 0, "NE20#9"); // FnbswapExchange20#getSellPrice: EMPTY_RESERVE
 
-        // Calculate amount to receive (with fee)
+        // Calculate amount to receive (with fee) before royalty
         uint256 _assetSoldAmount_withFee = _assetSoldAmount * FEE_MULTIPLIER;
-        uint256 numerator = _assetSoldAmount_withFee * _assetBoughtReserve;
         uint256 denominator = (_assetSoldReserve * 1000) + _assetSoldAmount_withFee;
-        return numerator / denominator; //Rounding errors will favor Niftyswap, so nothing to do
+        // Fanbase fix A-1: full-precision multiply-then-divide. _removeLiquidity calls this with reserves
+        // multiplied by the LP supply, and the plain product overflowed in large pools, locking liquidity.
+        // Same result as before wherever the old formula did not overflow.
+        return _mulDiv(_assetSoldAmount_withFee, _assetBoughtReserve, denominator); //Rounding errors will favor Fnbswap, so nothing to do
+    }
+
+    /**
+     * @dev Fanbase fix A-1: floor(x * y / denominator) with a 512-bit intermediate product.
+     * From OpenZeppelin Contracts v4.8 Math.mulDiv (MIT), originally by Remco Bloemen.
+     */
+    function _mulDiv(uint256 x, uint256 y, uint256 denominator) private pure returns (uint256 result) {
+        unchecked {
+            uint256 prod0; // Least significant 256 bits of the product
+            uint256 prod1; // Most significant 256 bits of the product
+            assembly {
+                let mm := mulmod(x, y, not(0))
+                prod0 := mul(x, y)
+                prod1 := sub(sub(mm, prod0), lt(mm, prod0))
+            }
+            if (prod1 == 0) {
+                return prod0 / denominator;
+            }
+            require(denominator > prod1, "NE20#37"); // FnbswapExchange20#_mulDiv: OVERFLOW
+            uint256 remainder;
+            assembly {
+                remainder := mulmod(x, y, denominator)
+                prod1 := sub(prod1, gt(remainder, prod0))
+                prod0 := sub(prod0, remainder)
+            }
+            uint256 twos = denominator & (~denominator + 1);
+            assembly {
+                denominator := div(denominator, twos)
+                prod0 := div(prod0, twos)
+                twos := add(div(sub(0, twos), twos), 1)
+            }
+            prod0 |= prod1 * twos;
+            uint256 inverse = (3 * denominator) ^ 2;
+            inverse *= 2 - denominator * inverse;
+            inverse *= 2 - denominator * inverse;
+            inverse *= 2 - denominator * inverse;
+            inverse *= 2 - denominator * inverse;
+            inverse *= 2 - denominator * inverse;
+            inverse *= 2 - denominator * inverse;
+            result = prod0 * inverse;
+        }
+    }
+
+    /**
+     * @dev Pricing function used for converting Tokens to currency token (including royalty and platform fee)
+     * @param _tokenId            Id ot token being sold
+     * @param _assetSoldAmount    Amount of Tokens being sold.
+     * @param _assetSoldReserve   Amount of Tokens in exchange reserves.
+     * @param _assetBoughtReserve Amount of currency tokens in exchange reserves.
+     * @return price Amount of currency tokens to receive from Fnbswap.
+     */
+    function getSellPriceWithRoyalty(
+        uint256 _tokenId,
+        uint256 _assetSoldAmount,
+        uint256 _assetSoldReserve,
+        uint256 _assetBoughtReserve
+    ) public view override returns (uint256 price) {
+        uint256 sellAmount = getSellPrice(_assetSoldAmount, _assetSoldReserve, _assetBoughtReserve);
+        (, uint256 royaltyAmount) = getRoyaltyInfo(_tokenId, sellAmount);
+        (, uint256 fee) = IFnbswapFactory20(factory).platformFeeInfo();
+        return sellAmount - royaltyAmount - sellAmount * fee / ROYALTIES_DENOMINATOR;
     }
 
     //
@@ -273,32 +430,35 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
      * @param _provider      Address that provides liquidity to the reserve
      * @param _tokenIds      Array of Token IDs where liquidity is added
      * @param _tokenAmounts  Array of amount of Tokens deposited corresponding to each ID provided in _tokenIds
-     * @param _maxCurrency   Array of maximum number of tokens deposited for each ID provided in _tokenIds.
-     * Deposits max amount if total liquidity pool token supply is 0.
-     * @param _deadline      Timestamp after which this transaction will be reverted
+     * @param _obj          maxCurrency: maximum currency deposited for each ID provided in _tokenIds
+     * (deposits max amount if total liquidity pool token supply is 0); deadline: timestamp after which
+     * this transaction will be reverted; minCurrency: minimum currency deposited for each ID (Fanbase fix M-1)
      */
     function _addLiquidity(
         address _provider,
         uint256[] memory _tokenIds,
         uint256[] memory _tokenAmounts,
-        uint256[] memory _maxCurrency,
-        uint256 _deadline
+        AddLiquidityObj memory _obj // maxCurrency, deadline and minCurrency together
     ) internal nonReentrant {
         // Requirements
         // solhint-disable-next-line not-rely-on-time
-        require(_deadline >= block.timestamp, "NE#09"); // NiftyswapExchange#_addLiquidity: DEADLINE_EXCEEDED
+        require(_obj.deadline >= block.timestamp, "NE20#10"); // FnbswapExchange20#_addLiquidity: DEADLINE_EXCEEDED
 
         // Initialize variables
         uint256 nTokens = _tokenIds.length; // Number of Token IDs to deposit
+        // Fanbase fix M-1: one maximum and one minimum per token id
+        require(
+            _obj.maxCurrency.length == nTokens && _obj.minCurrency.length == nTokens,
+            "NE20#33" // FnbswapExchange20#_addLiquidity: INVALID_ARRAYS_LENGTH
+        );
         uint256 totalCurrency = 0; // Total amount of currency tokens to transfer
 
         // Initialize arrays
         uint256[] memory liquiditiesToMint = new uint256[](nTokens);
         uint256[] memory currencyAmounts = new uint256[](nTokens);
-        uint256[] memory tokenReserves = new uint256[](nTokens);
 
         // Get token reserves
-        tokenReserves = _getTokenReserves(_tokenIds);
+        uint256[] memory tokenReserves = _getTokenReserves(_tokenIds);
 
         // Assumes tokens _ids are deposited already, but not currency tokens
         // as this is calculated and executed below.
@@ -310,14 +470,8 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             uint256 amount = _tokenAmounts[i];
 
             // Check if input values are acceptable
-            require(_maxCurrency[i] > 0, "NE#10"); // NiftyswapExchange#_addLiquidity: NULL_MAX_CURRENCY
-            require(amount > 0, "NE#11"); // NiftyswapExchange#_addLiquidity: NULL_TOKENS_AMOUNT
-
-            // If the token contract and currency contract are the same, prevent the creation
-            // of a currency pool.
-            if (currencyPoolBanned) {
-                require(tokenId != currencyID, "NE#12"); // NiftyswapExchange#_addLiquidity: CURRENCY_POOL_FORBIDDEN
-            }
+            require(_obj.maxCurrency[i] > 0, "NE20#11"); // FnbswapExchange20#_addLiquidity: NULL_MAX_CURRENCY
+            require(amount > 0, "NE20#12"); // FnbswapExchange20#_addLiquidity: NULL_TOKENS_AMOUNT
 
             // Current total liquidity calculated in currency token
             uint256 totalLiquidity = totalSupplies[tokenId];
@@ -341,10 +495,10 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
                  * Adding 1 if rounding errors so to not favor users incorrectly
                  */
                 (uint256 currencyAmount, bool rounded) = divRound(amount * currencyReserve, tokenReserve - amount);
-                require(
-                    _maxCurrency[i] >= currencyAmount,
-                    "NE#13" // NiftyswapExchange#_addLiquidity: MAX_CURRENCY_AMOUNT_EXCEEDED
-                );
+                require(_obj.maxCurrency[i] >= currencyAmount, "NE20#13"); // FnbswapExchange20#_addLiquidity: MAX_CURRENCY_AMOUNT_EXCEEDED
+                // Fanbase fix M-1: with maxCurrency this bounds the price on both sides, so a deposit
+                // cannot go in at a price someone pushed down just before it (like Uniswap amountMin)
+                require(currencyAmount >= _obj.minCurrency[i], "NE20#38"); // FnbswapExchange20#_addLiquidity: INSUFFICIENT_CURRENCY_AMOUNT
 
                 // Update currency reserve size for Token id before transfer
                 currencyReserves[tokenId] = currencyReserve + currencyAmount;
@@ -361,10 +515,10 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
                 // Mint liquidity ownership tokens and increase liquidity supply accordingly
                 totalSupplies[tokenId] = totalLiquidity + liquiditiesToMint[i];
             } else {
-                uint256 maxCurrency = _maxCurrency[i];
+                uint256 maxCurrency = _obj.maxCurrency[i];
 
                 // Otherwise rounding error could end up being significant on second deposit
-                require(maxCurrency >= 1000000000, "NE#14"); // NiftyswapExchange#_addLiquidity: INVALID_CURRENCY_AMOUNT
+                require(maxCurrency >= 1000, "NE20#14"); // FnbswapExchange20#_addLiquidity: INVALID_CURRENCY_AMOUNT
 
                 // Update currency  reserve size for Token id before transfer
                 currencyReserves[tokenId] = maxCurrency;
@@ -380,13 +534,16 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
                 liquiditiesToMint[i] = maxCurrency;
                 currencyAmounts[i] = maxCurrency;
             }
+
+            // Fanbase fix: never mint 0 LP for a deposit
+            require(liquiditiesToMint[i] > 0, "NE20#39"); // FnbswapExchange20#_addLiquidity: NULL_LIQUIDITY_MINTED
         }
+
+        // Transfer all currency to this contract
+        IERC20OZ(currency).safeTransferFrom(_provider, address(this), totalCurrency);
 
         // Mint liquidity pool tokens
         _batchMint(_provider, _tokenIds, liquiditiesToMint, "");
-
-        // Transfer all currency to this contract
-        currency.safeTransferFrom(_provider, address(this), currencyID, totalCurrency, abi.encode(DEPOSIT_SIG));
 
         // Emit event
         emit LiquidityAdded(_provider, _tokenIds, _tokenAmounts, currencyAmounts);
@@ -404,18 +561,21 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
      * @return tokenAmount    Token corresponding to pool amount plus rounded currency.
      */
     function _toRoundedLiquidity(
+        uint256 _tokenId,
         uint256 _amountPool,
         uint256 _tokenReserve,
         uint256 _currencyReserve,
         uint256 _totalLiquidity
     )
         internal
-        pure
+        view
         returns (
             uint256 currencyAmount,
             uint256 tokenAmount,
             uint256 soldTokenNumerator,
-            uint256 boughtCurrencyNumerator
+            uint256 boughtCurrencyNumerator,
+            address royaltyRecipient,
+            uint256 royaltyNumerator
         )
     {
         uint256 currencyNumerator = _amountPool * _currencyReserve;
@@ -423,6 +583,7 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
 
         // Convert all tokenProduct rest to currency
         soldTokenNumerator = tokenNumerator % _totalLiquidity;
+
         if (soldTokenNumerator != 0) {
             // The trade happens "after" funds are out of the pool
             // so we need to remove these funds before computing the rate
@@ -434,7 +595,17 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             // this step is important to avoid an error withdrawing all left liquidity
             if (virtualCurrencyReserve != 0 && virtualTokenReserve != 0) {
                 boughtCurrencyNumerator = getSellPrice(soldTokenNumerator, virtualTokenReserve, virtualCurrencyReserve);
+
+                // Discount royalty currency
+                (royaltyRecipient, royaltyNumerator) = getRoyaltyInfo(_tokenId, boughtCurrencyNumerator);
+                boughtCurrencyNumerator -= royaltyNumerator;
+
                 currencyNumerator += boughtCurrencyNumerator;
+
+                // Add royalty numerator (needs to be converted to ROYALTIES_DENOMINATOR)
+                // Fanbase fix F-1: round the royalty down to whole currency units, so that
+                // _removeLiquidity can take exactly the same amount out of the currency reserve
+                royaltyNumerator = (royaltyNumerator / _totalLiquidity) * ROYALTIES_DENOMINATOR;
             }
         }
 
@@ -463,12 +634,11 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
     ) internal nonReentrant {
         // Input validation
         // solhint-disable-next-line not-rely-on-time
-        require(_deadline > block.timestamp, "NE#15"); // NiftyswapExchange#_removeLiquidity: DEADLINE_EXCEEDED
+        require(_deadline > block.timestamp, "NE20#15"); // FnbswapExchange20#_removeLiquidity: DEADLINE_EXCEEDED
 
         // Initialize variables
         uint256 nTokens = _tokenIds.length; // Number of Token IDs to deposit
         uint256 totalCurrency = 0; // Total amount of currency  to transfer
-
         uint256[] memory tokenAmounts = new uint256[](nTokens); // Amount of Tokens to transfer for each id
 
         // Structs contain most information for the event
@@ -479,8 +649,8 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
         // Get token reserves
         uint256[] memory tokenReserves = _getTokenReserves(_tokenIds);
 
-        // Assumes NIFTY liquidity tokens are already received by contract, but not
-        // the currency  nor the Tokens Ids
+        // Assumes LP tokens are already received by contract, but not
+        // the currency nor the Tokens Ids
 
         // Remove liquidity for each Token ID in _tokenIds
         for (uint256 i = 0; i < nTokens; i++) {
@@ -490,7 +660,7 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
 
             // Load total liquidity pool token supply for Token _id
             uint256 totalLiquidity = totalSupplies[id];
-            require(totalLiquidity > 0, "NE#16"); // NiftyswapExchange#_removeLiquidity: NULL_TOTAL_LIQUIDITY
+            require(totalLiquidity > 0, "NE20#16"); // FnbswapExchange20#_removeLiquidity: NULL_TOTAL_LIQUIDITY
 
             // Load currency and Token reserve's supply of Token id
             uint256 currencyReserve = currencyReserves[id];
@@ -498,14 +668,28 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             // Calculate amount to withdraw for currency  and Token _id
             uint256 currencyAmount;
             uint256 tokenAmount;
+            // Fanbase fix F-1: royalty paid out of this pool's currency reserve
+            uint256 royaltyAmount;
 
             {
                 uint256 tokenReserve = tokenReserves[i];
                 uint256 soldTokenNumerator;
                 uint256 boughtCurrencyNumerator;
+                address royaltyRecipient;
+                uint256 royaltyNumerator;
 
-                (currencyAmount, tokenAmount, soldTokenNumerator, boughtCurrencyNumerator) =
-                    _toRoundedLiquidity(amountPool, tokenReserve, currencyReserve, totalLiquidity);
+                (
+                    currencyAmount,
+                    tokenAmount,
+                    soldTokenNumerator,
+                    boughtCurrencyNumerator,
+                    royaltyRecipient,
+                    royaltyNumerator
+                ) = _toRoundedLiquidity(id, amountPool, tokenReserve, currencyReserve, totalLiquidity);
+
+                // Add royalties
+                royaltiesNumerator[royaltyRecipient] += royaltyNumerator;
+                royaltyAmount = royaltyNumerator / ROYALTIES_DENOMINATOR;
 
                 // Add trade info to event
                 eventObjs[i].soldTokenNumerator = soldTokenNumerator;
@@ -514,17 +698,19 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             }
 
             // Verify if amounts to withdraw respect minimums specified
-            require(
-                currencyAmount >= _minCurrency[i],
-                "NE#17" // NiftyswapExchange#_removeLiquidity: INSUFFICIENT_CURRENCY_AMOUNT
-            );
-            require(tokenAmount >= _minTokens[i], "NE#18"); // NiftyswapExchange#_removeLiquidity: INSUFFICIENT_TOKENS
+            require(currencyAmount >= _minCurrency[i], "NE20#17"); // FnbswapExchange20#_removeLiquidity: INSUFFICIENT_CURRENCY_AMOUNT
+            require(tokenAmount >= _minTokens[i], "NE20#18"); // FnbswapExchange20#_removeLiquidity: INSUFFICIENT_TOKENS
 
             // Update total liquidity pool token supply of Token _id
             totalSupplies[id] = totalLiquidity - amountPool;
 
             // Update currency reserve size for Token id
-            currencyReserves[id] = currencyReserve - currencyAmount;
+            // Fanbase fix F-1: the royalty leaves the reserve too, otherwise it is owed twice
+            currencyReserves[id] = currencyReserve - currencyAmount - royaltyAmount;
+
+            // Fanbase fix N-2: while LP tokens remain, the currency reserve must stay above zero,
+            // otherwise prices divide by zero and the pool of this id is bricked for good
+            require(totalSupplies[id] == 0 || currencyReserves[id] > 0, "NE20#34"); // FnbswapExchange20#_removeLiquidity: RESERVE_EMPTIED
 
             // Update totalCurrency and tokenAmounts
             totalCurrency += currencyAmount;
@@ -536,8 +722,8 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
         // Burn liquidity pool tokens for offchain supplies
         _batchBurn(address(this), _tokenIds, _poolTokenAmounts);
 
-        // Transfer total currency  and all Tokens ids
-        currency.safeTransferFrom(address(this), _provider, currencyID, totalCurrency, "");
+        // Transfer total currency and all Tokens ids
+        IERC20OZ(currency).safeTransfer(_provider, totalCurrency);
         token.safeBatchTransferFrom(address(this), _provider, _tokenIds, tokenAmounts, "");
 
         // Emit event
@@ -545,20 +731,15 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
     }
 
     //
-    // Receiver Method Handlers
+    // Receive Method Handlers
     //
 
     // Method signatures for onReceive control logic
 
-    // bytes4(keccak256(
-    //   "_currencyToToken(uint256[],uint256[],uint256,uint256,address)"
+    // Method tag, kept from upstream: bytes4(keccak256(
+    //   "_tokenToCurrency(uint256[],uint256[],uint256,uint256,address,address[],uint256[])"
     // ));
-    bytes4 internal constant BUYTOKENS_SIG = 0xb2d81047;
-
-    // bytes4(keccak256(
-    //   "_tokenToCurrency(uint256[],uint256[],uint256,uint256,address)"
-    // ));
-    bytes4 internal constant SELLTOKENS_SIG = 0xdb08ec97;
+    bytes4 internal constant SELLTOKENS_SIG = 0xade79c7a;
 
     //  bytes4(keccak256(
     //   "_addLiquidity(address,uint256[],uint256[],uint256[],uint256)"
@@ -570,10 +751,46 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
     // ));
     bytes4 internal constant REMOVELIQUIDITY_SIG = 0x5c0bf259;
 
-    // bytes4(keccak256(
-    //   "DepositTokens()"
-    // ));
-    bytes4 internal constant DEPOSIT_SIG = 0xc8c323f9;
+    //
+    // Buying Tokens
+    //
+
+    /**
+     * @notice Convert currency tokens to Tokens _id and transfers Tokens to recipient.
+     * @dev User specifies MAXIMUM inputs (_maxCurrency) and EXACT outputs.
+     * @dev Assumes that all trades will be successful, or revert the whole tx
+     * @dev Exceeding currency tokens sent will be refunded to recipient
+     * @dev Sorting IDs is mandatory for efficient way of preventing duplicated IDs (which would lead to exploit)
+     * @param _tokenIds            Array of Tokens ID that are bought
+     * @param _tokensBoughtAmounts Amount of Tokens id bought for each corresponding Token id in _tokenIds
+     * @param _maxCurrency         Total maximum amount of currency tokens to spend for all Token ids
+     * @param _deadline            Timestamp after which this transaction will be reverted
+     * @param _recipient           The address that receives output Tokens and refund
+     * @return currencySold How much currency was actually sold.
+     */
+    function buyTokens(
+        uint256[] memory _tokenIds,
+        uint256[] memory _tokensBoughtAmounts,
+        uint256 _maxCurrency,
+        uint256 _deadline,
+        address _recipient
+    ) external override returns (uint256[] memory) {
+        // solhint-disable-next-line not-rely-on-time
+        require(_deadline >= block.timestamp, "NE20#19"); // FnbswapExchange20#buyTokens: DEADLINE_EXCEEDED
+        require(_tokenIds.length > 0, "NE20#20"); // FnbswapExchange20#buyTokens: INVALID_CURRENCY_IDS_AMOUNT
+
+        // Transfer the tokens for purchase
+        IERC20OZ(currency).safeTransferFrom(msg.sender, address(this), _maxCurrency);
+
+        address recipient = _recipient == address(0x0) ? msg.sender : _recipient;
+
+        // Execute trade and retrieve amount of currency spent
+        uint256[] memory currencySold =
+            _currencyToToken(_tokenIds, _tokensBoughtAmounts, _maxCurrency, _deadline, recipient);
+        emit TokensPurchase(msg.sender, recipient, _tokenIds, _tokensBoughtAmounts, currencySold);
+
+        return currencySold;
+    }
 
     /**
      * @notice Handle which method is being called on transfer
@@ -587,7 +804,7 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
      * @return bytes4(keccak256("onERC1155BatchReceived(address,address,uint256[],uint256[],bytes)")
      */
     function onERC1155BatchReceived(
-        address, // _operator,
+        address _operator,
         address _from,
         uint256[] memory _ids,
         uint256[] memory _amounts,
@@ -595,43 +812,18 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
     ) public override returns (bytes4) {
         // This function assumes that the ERC-1155 token contract can
         // only call `onERC1155BatchReceived()` via a valid token transfer.
-        // Users must be responsible and only use this Niftyswap exchange
+        // Users must be responsible and only use this Fnbswap exchange
         // contract with ERC-1155 compliant token contracts.
 
         // Obtain method to call via object signature
         bytes4 functionSignature = abi.decode(_data, (bytes4));
 
         //
-        // Buying Tokens
+        // Selling Tokens
         //
-        if (functionSignature == BUYTOKENS_SIG) {
-            // Tokens received need to be currency contract
-            require(
-                msg.sender == address(currency),
-                "NE#19" // NiftyswapExchange#onERC1155BatchReceived: INVALID_CURRENCY_TRANSFERRED
-            );
-            require(_ids.length == 1, "NE#20"); // NiftyswapExchange#onERC1155BatchReceived: INVALID_CURRENCY_IDS_AMOUNT
-            require(_ids[0] == currencyID, "NE#21"); // NiftyswapExchange#onERC1155BatchReceived: INVALID_CURRENCY_ID
-
-            // Decode BuyTokensObj from _data to call _currencyToToken()
-            BuyTokensObj memory obj;
-            (, obj) = abi.decode(_data, (bytes4, BuyTokensObj));
-            address recipient = obj.recipient == address(0x0) ? _from : obj.recipient;
-
-            // Execute trade and retrieve amount of currency spent
-            uint256[] memory currencySold =
-                _currencyToToken(obj.tokensBoughtIDs, obj.tokensBoughtAmounts, _amounts[0], obj.deadline, recipient);
-            emit TokensPurchase(_from, recipient, obj.tokensBoughtIDs, obj.tokensBoughtAmounts, currencySold);
-
-            //
-            // Selling Tokens
-            //
-        } else if (functionSignature == SELLTOKENS_SIG) {
+        if (functionSignature == SELLTOKENS_SIG) {
             // Tokens received need to be Token contract
-            require(
-                msg.sender == address(token),
-                "NE#22" // NiftyswapExchange#onERC1155BatchReceived: INVALID_TOKENS_TRANSFERRED
-            );
+            require(msg.sender == address(token), "NE20#22"); // FnbswapExchange20#onERC1155BatchReceived: INVALID_TOKENS_TRANSFERRED
 
             // Decode SellTokensObj from _data to call _tokenToCurrency()
             SellTokensObj memory obj;
@@ -639,7 +831,8 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             address recipient = obj.recipient == address(0x0) ? _from : obj.recipient;
 
             // Execute trade and retrieve amount of currency received
-            uint256[] memory currencyBought = _tokenToCurrency(_ids, _amounts, obj.minCurrency, obj.deadline, recipient);
+            uint256[] memory currencyBought =
+                _tokenToCurrency(_ids, _amounts, obj.minCurrency, obj.deadline, recipient);
             emit CurrencyPurchase(_from, recipient, _ids, _amounts, currencyBought);
 
             //
@@ -647,22 +840,22 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             //
         } else if (functionSignature == ADDLIQUIDITY_SIG) {
             // Only allow to receive ERC-1155 tokens from `token` contract
-            require(msg.sender == address(token), "NE#23"); // NiftyswapExchange#onERC1155BatchReceived: INVALID_TOKEN_TRANSFERRED
+            require(msg.sender == address(token), "NE20#24"); // FnbswapExchange20#onERC1155BatchReceived: INVALID_TOKEN_TRANSFERRED
+            // Fanbase fix A-2: the provider pays currency, so only the token owner may add liquidity,
+            // not an operator the owner approved on the token contract
+            require(_operator == _from, "NE20#36"); // FnbswapExchange20#onERC1155BatchReceived: OPERATOR_NOT_PROVIDER
 
             // Decode AddLiquidityObj from _data to call _addLiquidity()
             AddLiquidityObj memory obj;
             (, obj) = abi.decode(_data, (bytes4, AddLiquidityObj));
-            _addLiquidity(_from, _ids, _amounts, obj.maxCurrency, obj.deadline);
+            _addLiquidity(_from, _ids, _amounts, obj);
 
             //
             // Removing Liquidity Tokens
             //
         } else if (functionSignature == REMOVELIQUIDITY_SIG) {
-            // Tokens received need to be NIFTY-1155 tokens
-            require(
-                msg.sender == address(this),
-                "NE#24" // NiftyswapExchange#onERC1155BatchReceived: INVALID_NIFTY_TOKENS_TRANSFERRED
-            );
+            // Tokens received need to be LP tokens of this exchange
+            require(msg.sender == address(this), "NE20#25"); // FnbswapExchange20#onERC1155BatchReceived: INVALID_NIFTY_TOKENS_TRANSFERRED
 
             // Decode RemoveLiquidityObj from _data to call _removeLiquidity()
             RemoveLiquidityObj memory obj;
@@ -670,18 +863,10 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             _removeLiquidity(_from, _ids, _amounts, obj.minCurrency, obj.minTokens, obj.deadline);
 
             //
-            // Deposits & Invalid Calls
+            // Invalid Calls
             //
-        } else if (functionSignature == DEPOSIT_SIG) {
-            // Do nothing for when contract is self depositing
-            // This could be use to deposit currency "by accident", which would be locked
-            require(
-                msg.sender == address(currency),
-                "NE#25" // NiftyswapExchange#onERC1155BatchReceived: INVALID_TOKENS_DEPOSITED
-            );
-            require(_ids[0] == currencyID, "NE#26"); // NiftyswapExchange#onERC1155BatchReceived: INVALID_CURRENCY_ID
         } else {
-            revert("NiftyswapExchange#onERC1155BatchReceived: INVALID_METHOD");
+            revert("NE20#27"); // FnbswapExchange20#onERC1155BatchReceived: INVALID_METHOD
         }
 
         return ERC1155_BATCH_RECEIVED_VALUE;
@@ -703,7 +888,7 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
 
         require(
             ERC1155_BATCH_RECEIVED_VALUE == onERC1155BatchReceived(_operator, _from, ids, amounts, _data),
-            "NE#27" // NiftyswapExchange#onERC1155Received: INVALID_ONRECEIVED_MESSAGE
+            "NE20#28" // FnbswapExchange20#onERC1155Received: INVALID_ONRECEIVED_MESSAGE
         );
 
         return ERC1155_RECEIVED_VALUE;
@@ -713,7 +898,67 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
      * @notice Prevents receiving Ether or calls to unsuported methods
      */
     fallback() external {
-        revert("NE#28"); // NiftyswapExchange:UNSUPPORTED_METHOD
+        revert("NE20#29"); // FnbswapExchange20:UNSUPPORTED_METHOD
+    }
+
+    //
+    // Royalty Functions
+    //
+
+    /**
+     * @notice Will set the royalties fees and recipient for contracts that don't support ERC-2981
+     * @param _fee       Fee pourcentage with a 10000 basis (e.g. 0.3% is 30 and 1% is 100 and 100% is 10000)
+     * @param _recipient Address where to send the fees to
+     */
+    function setRoyaltyInfo(uint256 _fee, address _recipient) public onlyOwner {
+        // Don't use IS_ERC2981 in case token contract was updated
+        bool isERC2981 = token.supportsInterface(type(IERC2981).interfaceId);
+        require(!isERC2981, "NE20#30"); // FnbswapExchange20#setRoyaltyInfo: TOKEN SUPPORTS ERC-2981
+        require(_fee <= MAX_ROYALTY, "NE20#31"); // FnbswapExchange20#setRoyaltyInfo: ROYALTY_FEE_IS_TOO_HIGH
+        // Fanbase fix N-3: royalties credited to address(0) could never be sent
+        require(_fee == 0 || _recipient != address(0), "NE20#35"); // FnbswapExchange20#setRoyaltyInfo: INVALID_RECIPIENT
+
+        globalRoyaltyFee = _fee;
+        globalRoyaltyRecipient = _recipient;
+        emit RoyaltyChanged(_recipient, _fee);
+    }
+
+    /**
+     * @notice Will send the royalties that _royaltyRecipient can claim, if any
+     * @dev Anyone can call this function such that payout could be distributed
+     * regularly instead of being claimed.
+     * @param _royaltyRecipient Address that is able to claim royalties
+     */
+    function sendRoyalties(address _royaltyRecipient) external override {
+        uint256 royaltyAmount = royaltiesNumerator[_royaltyRecipient] / ROYALTIES_DENOMINATOR;
+        royaltiesNumerator[_royaltyRecipient] = royaltiesNumerator[_royaltyRecipient] % ROYALTIES_DENOMINATOR;
+        IERC20OZ(currency).safeTransfer(_royaltyRecipient, royaltyAmount);
+    }
+
+    /**
+     * @notice Will return how much of currency need to be paid for the royalty
+     * @notice Royalty is capped at 25% of the total amount of currency
+     * @param _tokenId ID of the erc-1155 token being traded
+     * @param _cost    Amount of currency sent/received for the trade
+     * @return recipient Address that will be able to claim the royalty
+     * @return royalty Amount of currency that will be sent to royalty recipient
+     */
+    function getRoyaltyInfo(uint256 _tokenId, uint256 _cost) public view returns (address recipient, uint256 royalty) {
+        if (IS_ERC2981) {
+            // Add a try/catch in-case token *removed* ERC-2981 support
+            try IERC2981(address(token)).royaltyInfo(_tokenId, _cost) returns (address _r, uint256 _c) {
+                // Cap to 25% of the total amount of currency
+                uint256 max = _cost * MAX_ROYALTY / ROYALTIES_DENOMINATOR;
+                // Fanbase fix N-3: no royalty when the token names no recipient
+                if (_r == address(0)) return (address(0), 0);
+                return (_r, _c > max ? max : _c);
+            } catch {
+                // Default back to global setting if error occurs
+                return (globalRoyaltyRecipient, (_cost * globalRoyaltyFee) / ROYALTIES_DENOMINATOR);
+            }
+        } else {
+            return (globalRoyaltyRecipient, (_cost * globalRoyaltyFee) / ROYALTIES_DENOMINATOR);
+        }
     }
 
     //
@@ -752,7 +997,7 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
         for (uint256 i = 0; i < nIds; i++) {
             // Load Token id reserve
             uint256 tokenReserve = token.balanceOf(address(this), _ids[i]);
-            prices[i] = getBuyPrice(_tokensBought[i], currencyReserves[_ids[i]], tokenReserve);
+            prices[i] = getBuyPriceWithRoyalty(_ids[i], _tokensBought[i], currencyReserves[_ids[i]], tokenReserve);
         }
 
         // Return prices
@@ -777,7 +1022,7 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
         for (uint256 i = 0; i < nIds; i++) {
             // Load Token id reserve
             uint256 tokenReserve = token.balanceOf(address(this), _ids[i]);
-            prices[i] = getSellPrice(_tokensSold[i], tokenReserve, currencyReserves[_ids[i]]);
+            prices[i] = getSellPriceWithRoyalty(_ids[i], _tokensSold[i], tokenReserve, currencyReserves[_ids[i]]);
         }
 
         // Return price
@@ -792,10 +1037,17 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
     }
 
     /**
-     * @return Address of the currency contract that is used as currency and its corresponding id
+     * @return LP fee per 1000 units
      */
-    function getCurrencyInfo() external view override returns (address, uint256) {
-        return (address(currency), currencyID);
+    function getLPFee() external view override returns (uint256) {
+        return 1000 - FEE_MULTIPLIER;
+    }
+
+    /**
+     * @return Address of the currency contract that is used as currency
+     */
+    function getCurrencyInfo() external view override returns (address) {
+        return (address(currency));
     }
 
     /**
@@ -823,6 +1075,32 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
      */
     function getFactoryAddress() external view override returns (address) {
         return factory;
+    }
+
+    /**
+     * @return Global royalty fee % if not supporting ERC-2981
+     */
+    function getGlobalRoyaltyFee() external view override returns (uint256) {
+        return globalRoyaltyFee;
+    }
+
+    /**
+     * @return Global royalty recipient if token not supporting ERC-2981
+     */
+    function getGlobalRoyaltyRecipient() external view override returns (address) {
+        return globalRoyaltyRecipient;
+    }
+
+    /**
+     * @return Get amount of currency in royalty an address can claim
+     * @param _royaltyRecipient Address to check the claimable royalties
+     */
+    function getRoyalties(address _royaltyRecipient) external view override returns (uint256) {
+        return royaltiesNumerator[_royaltyRecipient] / ROYALTIES_DENOMINATOR;
+    }
+
+    function getRoyaltiesNumerator(address _royaltyRecipient) external view override returns (uint256) {
+        return royaltiesNumerator[_royaltyRecipient];
     }
 
     //
@@ -861,10 +1139,7 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
             thisAddressArray[0] = address(this);
 
             for (uint256 i = 1; i < nTokens; i++) {
-                require(
-                    _tokenIds[i - 1] < _tokenIds[i],
-                    "NE#29" // NiftyswapExchange#_getTokenReserves: UNSORTED_OR_DUPLICATE_TOKEN_IDS
-                );
+                require(_tokenIds[i - 1] < _tokenIds[i], "NE20#32"); // FnbswapExchange20#_getTokenReserves: UNSORTED_OR_DUPLICATE_TOKEN_IDS
                 thisAddressArray[i] = address(this);
             }
             return token.balanceOfBatch(thisAddressArray, _tokenIds);
@@ -879,7 +1154,8 @@ contract NiftyswapExchange is ReentrancyGuard, ERC1155MintBurn, INiftyswapExchan
      * @return Whether a given interface is supported
      */
     function supportsInterface(bytes4 interfaceID) public pure override returns (bool) {
-        return interfaceID == type(IERC165).interfaceId || interfaceID == type(IERC1155).interfaceId
-            || interfaceID == type(IERC1155TokenReceiver).interfaceId;
+        return interfaceID == type(IERC20).interfaceId || interfaceID == type(IERC165).interfaceId
+            || interfaceID == type(IERC1155).interfaceId || interfaceID == type(IERC1155TokenReceiver).interfaceId
+            || interfaceID == type(IERC1155Metadata).interfaceId;
     }
 }

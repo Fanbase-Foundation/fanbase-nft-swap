@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// Modified by Fanbase (2026): N-1, AddLiquidityObj has minLiquidity.
+// Modified by Fanbase (2026): renamed from INiftyswapExchange20; AddLiquidityObj has minCurrency (M-1); no extra fees in trades.
 pragma solidity ^0.8.4;
 
-interface INiftyswapExchange20 {
+interface IFnbswapExchange20 {
     event TokensPurchase(
         address indexed buyer,
         address indexed recipient,
         uint256[] tokensBoughtIds,
         uint256[] tokensBoughtAmounts,
-        uint256[] currencySoldAmounts,
-        address[] extraFeeRecipients,
-        uint256[] extraFeeAmounts
+        uint256[] currencySoldAmounts
     );
 
     event CurrencyPurchase(
@@ -18,9 +16,7 @@ interface INiftyswapExchange20 {
         address indexed recipient,
         uint256[] tokensSoldIds,
         uint256[] tokensSoldAmounts,
-        uint256[] currencyBoughtAmounts,
-        address[] extraFeeRecipients,
-        uint256[] extraFeeAmounts
+        uint256[] currencyBoughtAmounts
     );
 
     event LiquidityAdded(
@@ -43,15 +39,13 @@ interface INiftyswapExchange20 {
     struct SellTokensObj {
         address recipient; // Who receives the currency
         uint256 minCurrency; // Total minimum number of currency  expected for all tokens sold
-        address[] extraFeeRecipients; // Array of addresses that will receive extra fee
-        uint256[] extraFeeAmounts; // Array of amounts of currency that will be sent as extra fee
         uint256 deadline; // Timestamp after which the tx isn't valid anymore
     }
 
     struct AddLiquidityObj {
         uint256[] maxCurrency; // Maximum number of currency to deposit with tokens
         uint256 deadline; // Timestamp after which the tx isn't valid anymore
-        uint256[] minLiquidity; // Fanbase fix N-1: minimum LP tokens to receive for each token id
+        uint256[] minCurrency; // Fanbase fix M-1: minimum currency to deposit with tokens
     }
 
     struct RemoveLiquidityObj {
@@ -75,8 +69,6 @@ interface INiftyswapExchange20 {
      * @param _maxCurrency         Total maximum amount of currency tokens to spend for all Token ids
      * @param _deadline            Timestamp after which this transaction will be reverted
      * @param _recipient           The address that receives output Tokens and refund
-     * @param _extraFeeRecipients  Array of addresses that will receive extra fee
-     * @param _extraFeeAmounts     Array of amounts of currency that will be sent as extra fee
      * @return currencySold How much currency was actually sold.
      */
     function buyTokens(
@@ -84,9 +76,7 @@ interface INiftyswapExchange20 {
         uint256[] memory _tokensBoughtAmounts,
         uint256 _maxCurrency,
         uint256 _deadline,
-        address _recipient,
-        address[] memory _extraFeeRecipients,
-        uint256[] memory _extraFeeAmounts
+        address _recipient
     ) external returns (uint256[] memory);
 
     //
@@ -149,7 +139,7 @@ interface INiftyswapExchange20 {
      * @param _assetBoughtAmount  Amount of Tokens being bought.
      * @param _assetSoldReserve   Amount of currency tokens in exchange reserves.
      * @param _assetBoughtReserve Amount of Tokens (output type) in exchange reserves.
-     * @return Amount of currency tokens to send to Niftyswap.
+     * @return Amount of currency tokens to send to Fnbswap.
      */
     function getBuyPrice(uint256 _assetBoughtAmount, uint256 _assetSoldReserve, uint256 _assetBoughtReserve)
         external
@@ -157,12 +147,12 @@ interface INiftyswapExchange20 {
         returns (uint256);
 
     /**
-     * @dev Pricing function used for converting Tokens to currency token (including royalty fee)
+     * @dev Pricing function used for converting Tokens to currency token (including royalty and platform fee)
      * @param _tokenId            Id ot token being sold
      * @param _assetBoughtAmount  Amount of Tokens being bought.
      * @param _assetSoldReserve   Amount of currency tokens in exchange reserves.
      * @param _assetBoughtReserve Amount of Tokens (output type) in exchange reserves.
-     * @return price Amount of currency tokens to send to Niftyswap.
+     * @return price Amount of currency tokens to send to Fnbswap.
      */
     function getBuyPriceWithRoyalty(
         uint256 _tokenId,
@@ -176,7 +166,7 @@ interface INiftyswapExchange20 {
      * @param _assetSoldAmount    Amount of Tokens being sold.
      * @param _assetSoldReserve   Amount of Tokens in exchange reserves.
      * @param _assetBoughtReserve Amount of currency tokens in exchange reserves.
-     * @return Amount of currency tokens to receive from Niftyswap.
+     * @return Amount of currency tokens to receive from Fnbswap.
      */
     function getSellPrice(uint256 _assetSoldAmount, uint256 _assetSoldReserve, uint256 _assetBoughtReserve)
         external
@@ -184,12 +174,12 @@ interface INiftyswapExchange20 {
         returns (uint256);
 
     /**
-     * @dev Pricing function used for converting Tokens to currency token (including royalty fee)
+     * @dev Pricing function used for converting Tokens to currency token (including royalty and platform fee)
      * @param _tokenId            Id ot token being sold
      * @param _assetSoldAmount    Amount of Tokens being sold.
      * @param _assetSoldReserve   Amount of Tokens in exchange reserves.
      * @param _assetBoughtReserve Amount of currency tokens in exchange reserves.
-     * @return price Amount of currency tokens to receive from Niftyswap.
+     * @return price Amount of currency tokens to receive from Fnbswap.
      */
     function getSellPriceWithRoyalty(
         uint256 _tokenId,
