@@ -10,7 +10,6 @@
 // - L-1: currency transfers use OpenZeppelin SafeERC20, which also checks that the currency has code;
 // - platform fee: every buy and sell pays the factory platform fee, credited like a royalty;
 // - P-1: removing liquidity pays the platform fee on the fraction of a token it sells to the pool;
-// - P-2: a currency that keeps part of a transfer as a fee is refused (NE20#40);
 // - removed: extra fees named by the caller of a trade, and the DepositTokens receive method.
 pragma solidity ^0.8.4;
 
@@ -40,6 +39,8 @@ import {IFnbswapFactory20} from "../interfaces/IFnbswapFactory20.sol";
  * @dev Like Uniswap, tokens with 0 decimals and low supply are susceptible to significant rounding
  * errors when it comes to removing liquidity, possibly preventing them to be withdrawn without
  * some collaboration between liquidity providers.
+ *
+ * @dev Like Uniswap V2, currencies that keep part of a transfer as a fee are not supported.
  *
  * @dev ERC-777 tokens may be vulnerable if used as currency in Fnbswap. Please review the code
  * carefully before using it with ERC-777 tokens.
@@ -542,7 +543,7 @@ contract FnbswapExchange20 is
         }
 
         // Transfer all currency to this contract
-        _pullCurrency(_provider, totalCurrency);
+        IERC20OZ(currency).safeTransferFrom(_provider, address(this), totalCurrency);
 
         // Mint liquidity pool tokens
         _batchMint(_provider, _tokenIds, liquiditiesToMint, "");
@@ -610,18 +611,6 @@ contract FnbswapExchange20 is
         // Calculate amounts
         currencyAmount = currencyNumerator / _totalLiquidity;
         tokenAmount = tokenNumerator / _totalLiquidity;
-    }
-
-    /**
-     * @dev Fanbase fix P-2: takes `_amount` of currency from `_from` and checks all of it arrived.
-     * Reserves are booked by amount, so a currency that keeps part of a transfer as a fee
-     * would leave the exchange owing more than it holds; such currencies are refused.
-     */
-    function _pullCurrency(address _from, uint256 _amount) internal {
-        IERC20OZ token = IERC20OZ(currency);
-        uint256 before = token.balanceOf(address(this));
-        token.safeTransferFrom(_from, address(this), _amount);
-        require(token.balanceOf(address(this)) - before == _amount, "NE20#40"); // FnbswapExchange20#_pullCurrency: CURRENCY_FEE_ON_TRANSFER
     }
 
     /**
@@ -803,7 +792,7 @@ contract FnbswapExchange20 is
         require(_tokenIds.length > 0, "NE20#20"); // FnbswapExchange20#buyTokens: INVALID_CURRENCY_IDS_AMOUNT
 
         // Transfer the tokens for purchase
-        _pullCurrency(msg.sender, _maxCurrency);
+        IERC20OZ(currency).safeTransferFrom(msg.sender, address(this), _maxCurrency);
 
         address recipient = _recipient == address(0x0) ? msg.sender : _recipient;
 

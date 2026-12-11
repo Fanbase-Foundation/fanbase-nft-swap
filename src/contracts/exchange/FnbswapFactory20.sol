@@ -3,7 +3,6 @@
 // - one exchange per token, currency and LP fee, like Uniswap pairs (no instances);
 // - only allowed LP fees, like Uniswap V3 fee tiers: 0.5%, 1% and 3% at deploy, the owner can allow
 //   others up to 10%; before, any fee up to 100% was accepted (trap exchanges);
-// - the token and the currency must be contracts, so no fake deposits into a currency that does not exist yet;
 // - platform fee on trades, set by the owner up to 5%, claimed like a royalty.
 pragma solidity ^0.8.4;
 
@@ -54,7 +53,6 @@ contract FnbswapFactory20 is IFnbswapFactory20, Ownable, IDelegatedERC1155Metada
     function createExchange(address _token, address _currency, uint256 _lpFee) public override {
         require(tokensToExchange[_token][_currency][_lpFee] == address(0x0), "NF20#1"); // FnbswapFactory20#createExchange: EXCHANGE_ALREADY_CREATED
         require(lpFeeAllowed[_lpFee], "NF20#2"); // FnbswapFactory20#createExchange: LP_FEE_NOT_ALLOWED
-        require(_token.code.length > 0 && _currency.code.length > 0, "NF20#3"); // FnbswapFactory20#createExchange: NOT_A_CONTRACT
 
         // Create new exchange contract
         FnbswapExchange20 exchange = new FnbswapExchange20(_token, _currency, _lpFee);

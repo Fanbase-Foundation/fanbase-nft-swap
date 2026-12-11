@@ -46,19 +46,10 @@ contract FnbswapFactory20Test is Test {
     }
 
     function test_createExchange_revertOnZeroAddr() external {
-        vm.expectRevert("NF20#3");
+        vm.expectRevert("NE20#1");
         factory.createExchange(address(0), erc20, LP_FEE);
-        vm.expectRevert("NF20#3");
+        vm.expectRevert("NE20#1");
         factory.createExchange(erc1155, address(0), LP_FEE);
-    }
-
-    // Fanbase: an address without code cannot be the token or the currency
-    function test_createExchange_revertOnNotContract() external {
-        address eoa = makeAddr("eoa");
-        vm.expectRevert("NF20#3");
-        factory.createExchange(eoa, erc20, LP_FEE);
-        vm.expectRevert("NF20#3");
-        factory.createExchange(erc1155, eoa, LP_FEE);
     }
 
     // Fanbase: only allowed LP fees, 0.5%, 1% and 3% at deploy

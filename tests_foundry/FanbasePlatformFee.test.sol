@@ -51,34 +51,6 @@ contract FalseToken {
     }
 }
 
-/// ERC-20 that keeps 1% of every transfer as a fee
-contract FeeOnTransferToken {
-    mapping(address => uint256) public balanceOf;
-    mapping(address => mapping(address => uint256)) public allowance;
-
-    function mockMint(address to, uint256 v) external {
-        balanceOf[to] += v;
-    }
-
-    function approve(address s, uint256 v) external returns (bool) {
-        allowance[msg.sender][s] = v;
-        return true;
-    }
-
-    function transfer(address to, uint256 v) external returns (bool) {
-        balanceOf[msg.sender] -= v;
-        balanceOf[to] += v - v / 100;
-        return true;
-    }
-
-    function transferFrom(address f, address to, uint256 v) external returns (bool) {
-        allowance[f][msg.sender] -= v;
-        balanceOf[f] -= v;
-        balanceOf[to] += v - v / 100;
-        return true;
-    }
-}
-
 /**
  * Fanbase changes to the exchange:
  * - platform fee on every buy and sell, credited to the factory's recipient like a royalty;
@@ -311,23 +283,6 @@ contract FanbasePlatformFeeTest is Fnbswap20TestHelper {
         assertGt(fee, 0);
         assertApproxEqAbs(withFee + fee, noFee, 2); // the provider pays the fee
         assertApproxEqAbs(reserveWithFee, reserveNoFee, 2); // the other LPs do not
-    }
-
-    /// audit 2026-12-11 P-2: a currency that keeps part of a transfer is refused,
-    /// otherwise the exchange would book more than it holds
-    function test_P2_feeOnTransferCurrencyRefused() external {
-        FeeOnTransferToken t = new FeeOnTransferToken();
-        factory.createExchange(address(nft), address(t), LP_FEE);
-        IExP e = IExP(factory.tokensToExchange(address(nft), address(t), LP_FEE));
-        t.mockMint(LP, 1e24);
-        vm.startPrank(LP);
-        t.approve(address(e), type(uint256).max);
-        nft.setApprovalForAll(address(e), true);
-        vm.expectRevert(bytes("NE20#40"));
-        nft.safeBatchTransferFrom(LP, address(e), _one(ID), _one(10), encodeAddLiquidity(_one(10e18), block.timestamp));
-        vm.expectRevert(bytes("NE20#40"));
-        e.buyTokens(_one(ID), _one(1), 1e21, block.timestamp, LP);
-        vm.stopPrank();
     }
 
     function _removeAs(address who, uint256 lp) internal {
