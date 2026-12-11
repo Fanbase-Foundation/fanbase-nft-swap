@@ -9,6 +9,8 @@
 // - A-2: only the token owner (not an approved operator) can add liquidity, since the owner pays currency;
 // - L-1: currency transfers use OpenZeppelin SafeERC20, which also checks that the currency has code;
 // - platform fee: every buy and sell pays the factory platform fee, credited like a royalty;
+// - P-1: removing liquidity pays the platform fee on the fraction of a token it sells to the pool;
+// - P-2: a currency that keeps part of a transfer as a fee is refused (NE20#40);
 // - removed: extra fees named by the caller of a trade, and the DepositTokens receive method.
 pragma solidity ^0.8.4;
 
@@ -540,7 +542,7 @@ contract FnbswapExchange20 is
         }
 
         // Transfer all currency to this contract
-        IERC20OZ(currency).safeTransferFrom(_provider, address(this), totalCurrency);
+        _pullCurrency(_provider, totalCurrency);
 
         // Mint liquidity pool tokens
         _batchMint(_provider, _tokenIds, liquiditiesToMint, "");
@@ -559,6 +561,9 @@ contract FnbswapExchange20 is
      *
      * @return currencyAmount Currency corresponding to pool amount plus rounded tokens.
      * @return tokenAmount    Token corresponding to pool amount plus rounded currency.
+     * @return soldTokenNumerator      Fraction of a token sold to the pool, times total liquidity.
+     * @return boughtCurrencyNumerator Currency got for it after royalty and fee, times total liquidity.
+     * @return feesAmount     Royalty and platform fee credited here; they leave the currency reserve too.
      */
     function _toRoundedLiquidity(
         uint256 _tokenId,
@@ -568,14 +573,12 @@ contract FnbswapExchange20 is
         uint256 _totalLiquidity
     )
         internal
-        view
         returns (
             uint256 currencyAmount,
             uint256 tokenAmount,
             uint256 soldTokenNumerator,
             uint256 boughtCurrencyNumerator,
-            address royaltyRecipient,
-            uint256 royaltyNumerator
+            uint256 feesAmount
         )
     {
         uint256 currencyNumerator = _amountPool * _currencyReserve;
@@ -596,22 +599,54 @@ contract FnbswapExchange20 is
             if (virtualCurrencyReserve != 0 && virtualTokenReserve != 0) {
                 boughtCurrencyNumerator = getSellPrice(soldTokenNumerator, virtualTokenReserve, virtualCurrencyReserve);
 
-                // Discount royalty currency
-                (royaltyRecipient, royaltyNumerator) = getRoyaltyInfo(_tokenId, boughtCurrencyNumerator);
-                boughtCurrencyNumerator -= royaltyNumerator;
+                // Discount royalty and platform fee
+                (boughtCurrencyNumerator, feesAmount) =
+                    _creditSaleFees(_tokenId, boughtCurrencyNumerator, _totalLiquidity);
 
                 currencyNumerator += boughtCurrencyNumerator;
-
-                // Add royalty numerator (needs to be converted to ROYALTIES_DENOMINATOR)
-                // Fanbase fix F-1: round the royalty down to whole currency units, so that
-                // _removeLiquidity can take exactly the same amount out of the currency reserve
-                royaltyNumerator = (royaltyNumerator / _totalLiquidity) * ROYALTIES_DENOMINATOR;
             }
         }
 
         // Calculate amounts
         currencyAmount = currencyNumerator / _totalLiquidity;
         tokenAmount = tokenNumerator / _totalLiquidity;
+    }
+
+    /**
+     * @dev Fanbase fix P-2: takes `_amount` of currency from `_from` and checks all of it arrived.
+     * Reserves are booked by amount, so a currency that keeps part of a transfer as a fee
+     * would leave the exchange owing more than it holds; such currencies are refused.
+     */
+    function _pullCurrency(address _from, uint256 _amount) internal {
+        IERC20OZ token = IERC20OZ(currency);
+        uint256 before = token.balanceOf(address(this));
+        token.safeTransferFrom(_from, address(this), _amount);
+        require(token.balanceOf(address(this)) - before == _amount, "NE20#40"); // FnbswapExchange20#_pullCurrency: CURRENCY_FEE_ON_TRANSFER
+    }
+
+    /**
+     * @dev Credits the royalty and the platform fee of the sale of a token fraction to the pool.
+     * Fanbase fix P-1: this is a sale like any other, so it pays the platform fee too.
+     * Fanbase fix F-1: both are rounded down to whole currency units, so that _removeLiquidity
+     * can take exactly the same amount out of the currency reserve.
+     * @param _gross Currency got for the fraction, times `_scale`.
+     * @return net        Currency left for the provider, times `_scale`.
+     * @return feesAmount Royalty plus platform fee credited, in whole currency units.
+     */
+    function _creditSaleFees(uint256 _tokenId, uint256 _gross, uint256 _scale)
+        internal
+        returns (uint256 net, uint256 feesAmount)
+    {
+        (address royaltyRecipient, uint256 royaltyNumerator) = getRoyaltyInfo(_tokenId, _gross);
+        (address feeRecipient, uint256 fee) = IFnbswapFactory20(factory).platformFeeInfo();
+        uint256 platformNumerator = _gross * fee / ROYALTIES_DENOMINATOR;
+        net = _gross - royaltyNumerator - platformNumerator;
+
+        uint256 royaltyAmount = royaltyNumerator / _scale;
+        uint256 platformAmount = platformNumerator / _scale;
+        royaltiesNumerator[royaltyRecipient] += royaltyAmount * ROYALTIES_DENOMINATOR;
+        royaltiesNumerator[feeRecipient] += platformAmount * ROYALTIES_DENOMINATOR;
+        feesAmount = royaltyAmount + platformAmount;
     }
 
     /**
@@ -668,28 +703,16 @@ contract FnbswapExchange20 is
             // Calculate amount to withdraw for currency  and Token _id
             uint256 currencyAmount;
             uint256 tokenAmount;
-            // Fanbase fix F-1: royalty paid out of this pool's currency reserve
-            uint256 royaltyAmount;
+            // Fanbase fix F-1, P-1: royalty and platform fee paid out of this pool's currency reserve
+            uint256 feesAmount;
 
             {
                 uint256 tokenReserve = tokenReserves[i];
                 uint256 soldTokenNumerator;
                 uint256 boughtCurrencyNumerator;
-                address royaltyRecipient;
-                uint256 royaltyNumerator;
 
-                (
-                    currencyAmount,
-                    tokenAmount,
-                    soldTokenNumerator,
-                    boughtCurrencyNumerator,
-                    royaltyRecipient,
-                    royaltyNumerator
-                ) = _toRoundedLiquidity(id, amountPool, tokenReserve, currencyReserve, totalLiquidity);
-
-                // Add royalties
-                royaltiesNumerator[royaltyRecipient] += royaltyNumerator;
-                royaltyAmount = royaltyNumerator / ROYALTIES_DENOMINATOR;
+                (currencyAmount, tokenAmount, soldTokenNumerator, boughtCurrencyNumerator, feesAmount) =
+                    _toRoundedLiquidity(id, amountPool, tokenReserve, currencyReserve, totalLiquidity);
 
                 // Add trade info to event
                 eventObjs[i].soldTokenNumerator = soldTokenNumerator;
@@ -705,8 +728,8 @@ contract FnbswapExchange20 is
             totalSupplies[id] = totalLiquidity - amountPool;
 
             // Update currency reserve size for Token id
-            // Fanbase fix F-1: the royalty leaves the reserve too, otherwise it is owed twice
-            currencyReserves[id] = currencyReserve - currencyAmount - royaltyAmount;
+            // Fanbase fix F-1, P-1: the royalty and the fee leave the reserve too, otherwise they are owed twice
+            currencyReserves[id] = currencyReserve - currencyAmount - feesAmount;
 
             // Fanbase fix N-2: while LP tokens remain, the currency reserve must stay above zero,
             // otherwise prices divide by zero and the pool of this id is bricked for good
@@ -780,7 +803,7 @@ contract FnbswapExchange20 is
         require(_tokenIds.length > 0, "NE20#20"); // FnbswapExchange20#buyTokens: INVALID_CURRENCY_IDS_AMOUNT
 
         // Transfer the tokens for purchase
-        IERC20OZ(currency).safeTransferFrom(msg.sender, address(this), _maxCurrency);
+        _pullCurrency(msg.sender, _maxCurrency);
 
         address recipient = _recipient == address(0x0) ? msg.sender : _recipient;
 

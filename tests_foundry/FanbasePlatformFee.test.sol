@@ -38,12 +38,44 @@ contract NoReturnToken {
 
 /// ERC-20 that returns false instead of reverting
 contract FalseToken {
+    function balanceOf(address) external pure returns (uint256) {
+        return 0;
+    }
+
     function transfer(address, uint256) external pure returns (bool) {
         return false;
     }
 
     function transferFrom(address, address, uint256) external pure returns (bool) {
         return false;
+    }
+}
+
+/// ERC-20 that keeps 1% of every transfer as a fee
+contract FeeOnTransferToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mockMint(address to, uint256 v) external {
+        balanceOf[to] += v;
+    }
+
+    function approve(address s, uint256 v) external returns (bool) {
+        allowance[msg.sender][s] = v;
+        return true;
+    }
+
+    function transfer(address to, uint256 v) external returns (bool) {
+        balanceOf[msg.sender] -= v;
+        balanceOf[to] += v - v / 100;
+        return true;
+    }
+
+    function transferFrom(address f, address to, uint256 v) external returns (bool) {
+        allowance[f][msg.sender] -= v;
+        balanceOf[f] -= v;
+        balanceOf[to] += v - v / 100;
+        return true;
     }
 }
 
@@ -230,5 +262,78 @@ contract FanbasePlatformFeeTest is Fnbswap20TestHelper {
         vm.prank(LP);
         vm.expectRevert(bytes("SafeERC20: ERC20 operation did not succeed"));
         nft.safeBatchTransferFrom(LP, address(e), _one(ID), _one(10), encodeAddLiquidity(_one(10e18), block.timestamp));
+    }
+
+    /// audit 2026-12-11 P-1: removing liquidity sells a fraction of a token to the pool;
+    /// that sale pays the platform fee like any other, and the exchange stays solvent
+    function test_P1_roundedRemovalPaysPlatformFee() external {
+        uint256 nftBefore = nft.balanceOf(TRADER, ID);
+        vm.prank(TRADER);
+        nft.safeBatchTransferFrom(
+            TRADER, address(ex), _one(ID), _one(1), encodeAddLiquidity(_one(2e18), block.timestamp)
+        );
+        uint256 lp = ex.balanceOf(TRADER, ID);
+        _removeAs(TRADER, lp * 99 / 100);
+        _removeAs(TRADER, ex.balanceOf(TRADER, ID));
+        assertEq(nft.balanceOf(TRADER, ID), nftBefore - 1); // the NFT was sold to the pool
+        uint256 fee = ex.getRoyaltiesNumerator(TREASURY) / 10000;
+        uint256 royalty = ex.getRoyaltiesNumerator(ARTIST) / 10000;
+        assertGt(fee, 0);
+        assertApproxEqAbs(fee * ROYALTY, royalty * FEE, ROYALTY); // fee is 1/5 of the 5% royalty
+        (uint256 currencyReserve, ) = _reserves();
+        assertGe(cur.balanceOf(address(ex)), currencyReserve + fee + royalty);
+        // everyone can still leave
+        _removeAs(LP, ex.balanceOf(LP, ID));
+        ex.sendRoyalties(TREASURY);
+        ex.sendRoyalties(ARTIST);
+        assertEq(nft.balanceOf(address(ex), ID), 0);
+    }
+
+    /// P-1: the fee comes out of what the provider receives, not out of the other LPs
+    function test_P1_feeComesOutOfProviderProceeds() external {
+        vm.prank(TRADER);
+        nft.safeBatchTransferFrom(
+            TRADER, address(ex), _one(ID), _one(1), encodeAddLiquidity(_one(2e18), block.timestamp)
+        );
+        uint256 lp = ex.balanceOf(TRADER, ID);
+        uint256 snap = vm.snapshot();
+        factory.setPlatformFee(TREASURY, 0);
+        uint256 before = cur.balanceOf(TRADER);
+        _removeAs(TRADER, lp / 2);
+        uint256 noFee = cur.balanceOf(TRADER) - before;
+        (uint256 reserveNoFee, ) = _reserves();
+        vm.revertTo(snap);
+        before = cur.balanceOf(TRADER);
+        _removeAs(TRADER, lp / 2);
+        uint256 withFee = cur.balanceOf(TRADER) - before;
+        (uint256 reserveWithFee, ) = _reserves();
+        uint256 fee = ex.getRoyaltiesNumerator(TREASURY) / 10000;
+        assertGt(fee, 0);
+        assertApproxEqAbs(withFee + fee, noFee, 2); // the provider pays the fee
+        assertApproxEqAbs(reserveWithFee, reserveNoFee, 2); // the other LPs do not
+    }
+
+    /// audit 2026-12-11 P-2: a currency that keeps part of a transfer is refused,
+    /// otherwise the exchange would book more than it holds
+    function test_P2_feeOnTransferCurrencyRefused() external {
+        FeeOnTransferToken t = new FeeOnTransferToken();
+        factory.createExchange(address(nft), address(t), LP_FEE);
+        IExP e = IExP(factory.tokensToExchange(address(nft), address(t), LP_FEE));
+        t.mockMint(LP, 1e24);
+        vm.startPrank(LP);
+        t.approve(address(e), type(uint256).max);
+        nft.setApprovalForAll(address(e), true);
+        vm.expectRevert(bytes("NE20#40"));
+        nft.safeBatchTransferFrom(LP, address(e), _one(ID), _one(10), encodeAddLiquidity(_one(10e18), block.timestamp));
+        vm.expectRevert(bytes("NE20#40"));
+        e.buyTokens(_one(ID), _one(1), 1e21, block.timestamp, LP);
+        vm.stopPrank();
+    }
+
+    function _removeAs(address who, uint256 lp) internal {
+        vm.prank(who);
+        ex.safeBatchTransferFrom(
+            who, address(ex), _one(ID), _one(lp), encodeRemoveLiquidity(_one(0), _one(0), block.timestamp + 1)
+        );
     }
 }
