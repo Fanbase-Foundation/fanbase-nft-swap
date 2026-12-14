@@ -722,7 +722,12 @@ contract FnbswapExchange20 is
 
             // Fanbase fix N-2: while LP tokens remain, the currency reserve must stay above zero,
             // otherwise prices divide by zero and the pool of this id is bricked for good
-            require(totalSupplies[id] == 0 || currencyReserves[id] > 0, "NE20#34"); // FnbswapExchange20#_removeLiquidity: RESERVE_EMPTIED
+            // and at least as many LP tokens as the first deposit mints, otherwise one LP token could be
+            // made worth so much that the next deposit loses a large part to rounding
+            require(
+                totalSupplies[id] == 0 || (currencyReserves[id] > 0 && totalSupplies[id] >= 1000),
+                "NE20#34" // FnbswapExchange20#_removeLiquidity: RESERVE_EMPTIED
+            );
 
             // Update totalCurrency and tokenAmounts
             totalCurrency += currencyAmount;
