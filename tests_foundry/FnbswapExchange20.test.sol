@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Fanbase (2026): ported from NiftyswapExchange20.test.sol.
 pragma solidity ^0.8.4;
 
 import {IERC165} from "@0xsequence/erc-1155/contracts/interfaces/IERC165.sol";

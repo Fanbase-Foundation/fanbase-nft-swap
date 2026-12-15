@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Fanbase (2026): renamed from Niftyswap20TestHelper.test.sol.
 pragma solidity ^0.8.4;
 
 import {IFnbswapExchange20} from "src/contracts/interfaces/IFnbswapExchange20.sol";

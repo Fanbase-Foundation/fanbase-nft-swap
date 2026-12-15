@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Fanbase (2026): only the constants of the exchange with an ERC-20 currency are kept.
 pragma solidity ^0.8.4;
 
 contract Constants {

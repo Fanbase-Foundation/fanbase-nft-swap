@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Fanbase (2026): ported from NiftyswapFactory20.test.sol.
 pragma solidity ^0.8.4;
 
 import {FnbswapFactory20} from "src/contracts/exchange/FnbswapFactory20.sol";
