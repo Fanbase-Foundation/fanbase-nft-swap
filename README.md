@@ -1,31 +1,49 @@
 # Fanbase NFT Swap
 
-AMM exchange between ERC-1155 tokens and an ERC-20 currency, based on Niftyswap (https://github.com/0xsequence/niftyswap, commit `6e0f3f6`, release 6.0.1). The upstream repository is archived.
+Fanbase NFT Swap is an automated market maker for ERC-1155 tokens. Each exchange trades the tokens of one ERC-1155 collection for one ERC-20 currency, with a separate liquidity pool for every token id. It is based on [Niftyswap](https://github.com/0xsequence/niftyswap).
 
-Fanbase deploys `FnbswapFactory20`, which creates `FnbswapExchange20` exchanges. Only the ERC-20 exchange is kept; the upstream ERC-1155 to ERC-1155 exchange, the wrapper and their tests are removed.
+## Contracts
 
-## Changes from upstream
+- [`FnbswapFactory20`](src/contracts/exchange/FnbswapFactory20.sol) creates exchanges, one per collection, currency and LP fee, and holds the platform fee.
+- [`FnbswapExchange20`](src/contracts/exchange/FnbswapExchange20.sol) holds the pools of a collection, trades and issues LP tokens, which are ERC-1155 too.
 
-- Names: `Niftyswap*` contracts are renamed `Fnbswap*`. Error codes (`NE20#`, `NF20#`) are kept.
-- `FnbswapFactory20`: one exchange per token, currency and LP fee (no `_instance`). The LP fee must be allowed: 0.5%, 1% and 3% at deploy, the owner can allow others up to 10% (`NF20#2`, `NF20#4`).
-- Platform fee: every buy and sell pays a fee set in the factory, 1% at deploy, at most 5% (`NF20#5`). It is paid on top of a buy and taken out of a sell, credited to the factory's recipient and claimed with `sendRoyalties`, like a royalty. Price getters include it.
-- Removed: extra fees named by the caller of a trade (`buyTokens` and the sell data no longer take them, events no longer carry them) and the `DepositTokens` method.
-- Currency transfers use OpenZeppelin `SafeERC20` 4.8.3 instead of `@uniswap/lib` `TransferHelper`; it also rejects a currency without code.
-- Adding liquidity: `AddLiquidityObj` has `minCurrency`, the minimum currency to deposit for each id. With `maxCurrency` it bounds the price on both sides (`NE20#38`). 0 LP is never minted (`NE20#39`). Array lengths are checked (`NE20#33`) (fix M-1).
-- When liquidity is removed and the token share is fractional, the royalty on the rounding trade is also taken out of the currency reserve. Before, the royalty was owed twice (fix F-1). That rounding trade also pays the platform fee, like any sale to the pool (fix P-1).
-- `Ownable`, `DelegatedOwnable`: the ownership events report the previous owner or parent (fix F-3).
-- Removing liquidity: a removal that would leave LP tokens with a zero currency reserve, or with fewer than 1000 LP tokens in all, reverts with `NE20#34` (fix N-2). The minimum keeps one LP token from being made so expensive that the next deposit loses a large part to rounding. The last provider still takes everything. But while others hold fewer than 1000 LP tokens, a provider cannot leave completely: 1000 LP tokens stay in all, and with them one whole token of each id, because tokens are not divisible. Those last LP tokens can be redeemed after one holder sends theirs to the other or somebody adds liquidity. With a platform fee and royalty of zero, the price of one LP token could be pushed up by free trades so that most of the next deposit stays behind; keep the platform fee above zero.
-- Only the owner of the tokens can add liquidity (`NE20#36`), not an operator approved on the token contract (fix A-2).
-- `getSellPrice` multiplies and divides at full precision, so large pools do not overflow (fix A-1).
-- Royalties: `setRoyaltyInfo` rejects a non-zero fee with a zero recipient (`NE20#35`), and no royalty is credited when an ERC-2981 token names no recipient (fix N-3).
+## Fees
 
-Like Uniswap V2, currencies that keep part of a transfer as a fee are not supported.
+- **LP fee**: 0.5%, 1% or 3%, chosen when the exchange is created. It stays in the pool.
+- **Platform fee**: 1% at deployment, at most 5%.
+- **Royalty**: paid to the creator of the collection, by ERC-2981 where the collection supports it.
 
-The data format of buy, sell and add-liquidity calls differs from upstream.
+The price getters with royalty include the platform fee.
 
-The 2020 audits in `audits/` cover the older ERC-1155 to ERC-1155 exchange. They do not cover `FnbswapExchange20`.
+## Differences from Niftyswap
+
+Based on release 6.0.1 (`6e0f3f6`). Only the exchange with an ERC-20 currency is kept.
+
+- One exchange per collection, currency and LP fee; LP fees come from a list set by the owner.
+- A platform fee is added; extra fees named by the caller of a trade are removed.
+- Liquidity can be added with a minimum as well as a maximum amount of currency.
+- Only the owner of the tokens can add them as liquidity.
+- Rounding, overflow and royalty accounting are corrected, and transfers use OpenZeppelin `SafeERC20`.
+
+The call data of trades and deposits differs from Niftyswap.
+
+## Good to know
+
+- Currencies that take a fee on transfer are not supported.
+- After a withdrawal a pool holds either nothing or at least 1000 LP tokens. A provider may therefore have to leave a small remainder while others hold fewer than that.
+- The reports in [`audits`](audits) are the 2020 audits of Niftyswap. They do not cover `FnbswapExchange20`.
+
+## Deployments
+
+Arbitrum Sepolia (testnet):
+
+| Contract | Address |
+|---|---|
+| FnbswapFactory20 | [`0x972628a5284A0d74Fb486a5f703DEfF030aE7b96`](https://sepolia.arbiscan.io/address/0x972628a5284A0d74Fb486a5f703DEfF030aE7b96) |
 
 ## Build and test
+
+Requires [Foundry](https://book.getfoundry.sh) and Yarn.
 
 ```
 git submodule update --init --recursive
@@ -34,8 +52,6 @@ forge build
 forge test
 ```
 
-The compiler is solc 0.8.16, as in the upstream `hardhat.config.ts`. The optimizer runs are 200 instead of 1650, so that `FnbswapFactory20`, which contains the exchange code, stays under the 24,576-byte contract size limit after the Fanbase fixes.
-
 ## License
 
-Apache License 2.0, see `LICENSE` and `NOTICE`.
+Apache-2.0, see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
