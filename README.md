@@ -33,9 +33,9 @@ The call data of trades and deposits differs from Niftyswap.
 - After a withdrawal a pool holds either nothing or at least 1000 LP tokens. A provider may therefore have to leave a small remainder while others hold fewer than that.
 - The reports in [`audits`](audits) are the 2020 audits of Niftyswap. They do not cover `FnbswapExchange20`.
 
-## Deployments
+## Testnet deployments
 
-Arbitrum Sepolia (testnet):
+These contracts are deployed for testing only, on Arbitrum Sepolia. There is no mainnet deployment yet.
 
 | Contract | Address |
 |---|---|
