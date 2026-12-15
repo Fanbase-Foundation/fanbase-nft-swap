@@ -14,3 +14,4 @@ coverage.json
 # Forge
 foundry_artifacts
 cache
+deployments/
