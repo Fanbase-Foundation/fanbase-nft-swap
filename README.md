@@ -33,9 +33,23 @@ The call data of trades and deposits differs from Niftyswap.
 - After a withdrawal a pool holds either nothing or at least 1000 LP tokens. A provider may therefore have to leave a small remainder while others hold fewer than that.
 - The reports in [`audits`](audits) are the 2020 audits of Niftyswap. They do not cover `FnbswapExchange20`.
 
-## Testnet deployments
+## Deployments
 
-These contracts are deployed for testing only, on Arbitrum Sepolia. There is no mainnet deployment yet.
+Ethereum (1), Arbitrum One (42161), Optimism (10), Polygon (137) and Avalanche (43114) have the same addresses:
+
+| Contract | Address | Explorers |
+|---|---|---|
+| FnbswapFactory20 | `0x9cB0465166D5C7D492113D1b0317b53397Bd4553` | [Ethereum](https://etherscan.io/address/0x9cB0465166D5C7D492113D1b0317b53397Bd4553) · [Arbitrum One](https://arbiscan.io/address/0x9cB0465166D5C7D492113D1b0317b53397Bd4553) · [Optimism](https://optimistic.etherscan.io/address/0x9cB0465166D5C7D492113D1b0317b53397Bd4553) · [Polygon](https://polygonscan.com/address/0x9cB0465166D5C7D492113D1b0317b53397Bd4553) · [Avalanche](https://snowscan.xyz/address/0x9cB0465166D5C7D492113D1b0317b53397Bd4553) |
+
+BNB Chain (56) has its own addresses. Do not use the ones above there:
+
+| Contract | Address |
+|---|---|
+| FnbswapFactory20 | [`0x8eeA55a77DE2c5242c634a74173784a811580BdE`](https://bscscan.com/address/0x8eeA55a77DE2c5242c634a74173784a811580BdE) |
+
+### Testnet
+
+Arbitrum Sepolia (421614), for testing only:
 
 | Contract | Address |
 |---|---|

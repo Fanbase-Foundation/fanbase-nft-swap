@@ -1,12 +1,11 @@
-// Deploys the NFT exchange on Arbitrum Sepolia and checks every function with real transactions.
+// Deploys the NFT exchange on a testnet (CHAIN, see lib.cjs) and checks every function with real transactions.
 //   node testnet/nft-swap.cjs deploy   node testnet/nft-swap.cjs check
-const { fs, path, T, ethers, provider, A, B, C, art, rows, start, rd, eth, code, now, row, eq, tx, no, errors, deploy, stripped } = require("./lib.cjs");
+const { CHAIN, NAME, USDC, fs, path, T, ethers, provider, A, B, C, art, rows, start, rd, eth, code, now, row, eq, tx, no, errors, deploy, stripped } = require("./lib.cjs");
 const S = path.resolve(__dirname, ".."), OUT = process.env.OUT || path.join(S, "deployments");
 const build = (f, c = f) => art(path.join(S, `foundry_artifacts/${f}.sol/${c}.json`));
 const aF = build("FnbswapFactory20"), aX = build("FnbswapExchange20"), aM = build("ERC1155MetadataPrefix"), aN = build("ERC1155Mock"), aR = build("ERC1155RoyaltyMock");
 const aH = build("FanbaseAudit14.test", "HookCurrency"), aE = build("FanbaseAudit14.test", "Reenterer"), aQ = art(path.join(T, "artifacts/contracts/mocks/MockUsdtNoReturn.sol/MockUsdtNoReturn.json"));
 const HASH = "0x039f7d2be2bce98b3487f802bf1c4de4a8cf3eb280497f191482a856b6bd3a72"; // the reviewed build, as in DeployFanbase.s.sol
-const USDC = "0x0ff861d14ee7D8bC6551a847A34FD6DBad5AdA21";
 const erc20 = ["function mint(address,uint256)", "function approve(address,uint256)", "function transfer(address,uint256)", "function balanceOf(address) view returns(uint256)"];
 const MAX = ethers.MaxUint256, Z = ethers.ZeroAddress, ARTIST = "0x00000000000000000000000000000000000A4715", FEE = 100n;
 const abi = ethers.AbiCoder.defaultAbiCoder(), u = (x) => ethers.parseUnits(x, 6), dl = () => Math.floor(Date.now() / 1000) + 3600;
@@ -29,16 +28,16 @@ function removal(pool, c, t, total, lp, roy, fee) {
 }
 
 async function doDeploy() {
-  const file = path.join(OUT, "421614.json");
+  const file = path.join(OUT, NAME());
   if (fs.existsSync(file)) throw Error("already deployed: " + file);
   if (ethers.keccak256(aF.bytecode.object) !== HASH) throw Error("not the reviewed build");
   const before = await provider.getBalance(A.address), f = await deploy(A, aF, [A.address, C, FEE]);
-  const d = { chainId: 421614, factory: f.contractAddress, owner: A.address, platformFeeRecipient: C, platformFee: Number(FEE), deployer: A.address, deployBlock: f.blockNumber, factoryTx: f.hash, spentEth: ethers.formatEther(before - (await eth(A.address))), deployedAt: new Date().toISOString() };
+  const d = { chainId: CHAIN, factory: f.contractAddress, owner: A.address, platformFeeRecipient: C, platformFee: Number(FEE), deployer: A.address, deployBlock: f.blockNumber, factoryTx: f.hash, spentEth: ethers.formatEther(before - (await eth(A.address))), deployedAt: new Date().toISOString() };
   fs.mkdirSync(OUT, { recursive: true }); fs.writeFileSync(file, JSON.stringify(d, null, 2) + "\n"); console.log(d);
 }
 
 async function check() {
-  const d = art(path.join(OUT, "421614.json")); await start();
+  const d = art(path.join(OUT, NAME())); await start();
   const eth0 = (await eth(A.address)) + (await eth(B.address));
   const F = new ethers.Contract(d.factory, aF.abi, provider), usdc = new ethers.Contract(USDC, erc20, provider);
   const at = (a, x) => new ethers.Contract(a, x.abi, provider), bal = (t, a) => rd(t, "balanceOf(address)", a), nb = (t, a, id) => rd(t, "balanceOf(address,uint256)", a, id);
@@ -169,6 +168,6 @@ async function check() {
 
   const names = rows.map((i) => i.fn).join(" "), all = [["Factory", aF], ["Exchange", aX]].flatMap(([c, a]) => a.abi.filter((i) => i.type === "function").map((i) => `${c}.${i.name}`)), miss = all.filter((f) => !names.includes(f.split(".")[1])); console.log("functions in the ABI:", all.length, "never named in the table:", miss.join(", ") || "none");
   const failed = rows.filter((i) => !i.ok).length; console.log("ETH used:", ethers.formatEther(eth0 - (await eth(A.address)) - (await eth(B.address))));
-  fs.writeFileSync(path.join(OUT, "421614-check.json"), JSON.stringify({ date: new Date().toISOString(), factory: d.factory, exchanges: { main: x, erc2981: y, reentry: v, noReturn: wt }, nft: t0, nftErc2981: rt, metadata: M.target, passed: rows.length - failed, failed, rows }, null, 1) + "\n"); console.log(`passed ${rows.length - failed}, failed ${failed}`); process.exitCode = failed ? 1 : 0;
+  fs.writeFileSync(path.join(OUT, NAME("-check")), JSON.stringify({ date: new Date().toISOString(), factory: d.factory, exchanges: { main: x, erc2981: y, reentry: v, noReturn: wt }, nft: t0, nftErc2981: rt, metadata: M.target, passed: rows.length - failed, failed, rows }, null, 1) + "\n"); console.log(`passed ${rows.length - failed}, failed ${failed}`); process.exitCode = failed ? 1 : 0;
 }
 (process.argv[2] === "deploy" ? doDeploy() : check()).catch((e) => { console.error("STOPPED:", e.shortMessage ?? e.message, (e.stack ?? "").split("\n").filter((l) => l.includes("nft-swap.cjs")).join("")); process.exitCode = 2; });
